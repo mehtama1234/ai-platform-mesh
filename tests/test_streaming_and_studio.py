@@ -386,3 +386,76 @@ def test_compiled_spa_and_asset_serving(studio_client) -> None:
 
     missing = client.get("/assets/does-not-exist.js")
     assert missing.status_code == 404
+
+
+def test_multi_role_signoffs_and_overview(studio_client) -> None:
+    client, _ = studio_client
+    hdr = {"X-API-Key": "mesh-key-clinical-dev"}
+
+    # 1. Overview returns 6 services, plain pitch, honest boundaries, and before/after proof
+    ov = client.get("/v1/mesh/overview")
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert ov_data["total_services"] == 6
+    assert ov_data["healthy_services"] == 6
+    assert len(ov_data["what_this_does_not_show"]) >= 3
+    assert "before" in ov_data["before_after"] and "after" in ov_data["before_after"]
+
+    # 2. Initial signoffs for CASE-7777 show 0 of 3 signed
+    s0 = client.get("/v1/mesh/signoffs/CASE-7777", headers=hdr)
+    assert s0.status_code == 200
+    d0 = s0.json()
+    assert d0["signed_count"] == 0
+    assert d0["total_roles"] == 3
+    assert d0["ready_for_release"] is False
+    assert [r["role_id"] for r in d0["roles"]] == [
+        "security_reviewer",
+        "clinical_lead",
+        "compliance_officer",
+    ]
+    assert all(r["status"] == "WAITING" for r in d0["roles"])
+
+    # 3. Stamp security_reviewer -> 1 of 3 signed + vault synced
+    st1 = client.post(
+        "/v1/mesh/signoffs/CASE-7777/stamp",
+        headers=hdr,
+        json={
+            "role_id": "security_reviewer",
+            "signer_name": "Alex Rivera",
+            "decision": "APPROVED",
+            "rationale": "Confirmed all patient personal details were redacted before model routing.",
+        },
+    )
+    assert st1.status_code == 200
+    d1 = st1.json()
+    assert d1["signed_count"] == 1
+    assert d1["ready_for_release"] is False
+    assert d1["vault_synced"] is True
+    assert d1["signature_digest"]
+
+    # 4. HITL queue includes enriched multi_role_status
+    q = client.get("/v1/mesh/hitl/queue", headers=hdr)
+    assert q.status_code == 200
+    case0 = q.json()["cases"][0]
+    assert case0["multi_role_status"]["signed_count"] == 1
+    assert case0["multi_role_status"]["total_roles"] == 3
+
+    # 5. Stamp remaining two roles -> 3 of 3 ready_for_release
+    for role_id, name in [
+        ("clinical_lead", "Dr. Maya Lin"),
+        ("compliance_officer", "Jordan Patel"),
+    ]:
+        resp = client.post(
+            "/v1/mesh/signoffs/CASE-7777/stamp",
+            headers=hdr,
+            json={
+                "role_id": role_id,
+                "signer_name": name,
+                "decision": "OVERRIDDEN" if role_id == "clinical_lead" else "APPROVED",
+                "rationale": f"Verified all requirements for {role_id} sign-off and audit chain.",
+            },
+        )
+        assert resp.status_code == 200
+    final_s = client.get("/v1/mesh/signoffs/CASE-7777", headers=hdr).json()
+    assert final_s["signed_count"] == 3
+    assert final_s["ready_for_release"] is True

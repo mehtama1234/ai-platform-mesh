@@ -12,6 +12,29 @@ from typing import Any
 
 from platform_mesh.config import TenantPolicy
 
+REVIEW_ROLES: tuple[dict[str, str], ...] = (
+    {
+        "role_id": "security_reviewer",
+        "role_label": "Security Reviewer",
+        "checks": "Confirms personal details were scrubbed and no prompt trickery slipped through.",
+        "code": "SEC-DLP-01",
+    },
+    {
+        "role_id": "clinical_lead",
+        "role_label": "Clinical / Domain Lead",
+        "checks": "Verifies medical facts, vital signs, and care plan before release.",
+        "code": "CLIN-MD-02",
+    },
+    {
+        "role_id": "compliance_officer",
+        "role_label": "Compliance Officer",
+        "checks": "Confirms the tamper-evident audit chain is intact and ready for inspection.",
+        "code": "CFR11-QA-03",
+    },
+)
+
+REVIEW_ROLES_BY_ID: dict[str, dict[str, str]] = {r["role_id"]: r for r in REVIEW_ROLES}
+
 
 class MeshStore:
     """Applies migrations/001_init.sql and persists tenant-isolated traces, spans, and flywheel runs."""
@@ -299,6 +322,115 @@ class MeshStore:
             return [
                 dict(r) if not self._is_postgres else self._row_to_dict(cur, r) for r in rows
             ]
+
+    def get_role_signoffs(self, case_id: str) -> dict[str, Any]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT case_id, role_id, role_label, tenant_id, status, signer_name, "
+            f"decision, rationale, signed_at, signature_digest "
+            f"FROM role_signoffs WHERE case_id = {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (case_id,))
+            rows = cur.fetchall()
+            signed_by_role: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(row) if not self._is_postgres else self._row_to_dict(cur, row)
+                signed_by_role[item["role_id"]] = item
+
+        roles: list[dict[str, Any]] = []
+        signed_count = 0
+        for spec in REVIEW_ROLES:
+            rid = spec["role_id"]
+            rec = signed_by_role.get(rid)
+            if rec is not None and rec.get("status") == "SIGNED":
+                signed_count += 1
+                roles.append(
+                    {
+                        "role_id": rid,
+                        "role_label": spec["role_label"],
+                        "checks": spec["checks"],
+                        "code": spec["code"],
+                        "status": "SIGNED",
+                        "signer_name": rec["signer_name"],
+                        "decision": rec["decision"],
+                        "rationale": rec["rationale"],
+                        "signed_at": rec["signed_at"],
+                        "signature_digest": rec["signature_digest"],
+                    }
+                )
+            else:
+                roles.append(
+                    {
+                        "role_id": rid,
+                        "role_label": spec["role_label"],
+                        "checks": spec["checks"],
+                        "code": spec["code"],
+                        "status": "WAITING",
+                        "signer_name": None,
+                        "decision": None,
+                        "rationale": None,
+                        "signed_at": None,
+                        "signature_digest": None,
+                    }
+                )
+        return {
+            "case_id": case_id,
+            "signed_count": signed_count,
+            "total_roles": len(REVIEW_ROLES),
+            "ready_for_release": signed_count == len(REVIEW_ROLES),
+            "roles": roles,
+        }
+
+    def record_role_signoff(
+        self,
+        *,
+        case_id: str,
+        role_id: str,
+        tenant_id: str,
+        signer_name: str,
+        decision: str,
+        rationale: str,
+        signature_digest: str,
+        signed_at: str | None = None,
+    ) -> dict[str, Any]:
+        spec = REVIEW_ROLES_BY_ID.get(role_id)
+        if spec is None:
+            raise ValueError(f"Unknown review role: {role_id}")
+        now = signed_at or datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        sql = (
+            f"INSERT INTO role_signoffs ("
+            f"case_id, role_id, role_label, tenant_id, status, signer_name, "
+            f"decision, rationale, signed_at, signature_digest"
+            f") VALUES ({', '.join([ph] * 10)}) "
+            f"ON CONFLICT (case_id, role_id) DO UPDATE SET "
+            f"tenant_id = excluded.tenant_id, status = excluded.status, "
+            f"signer_name = excluded.signer_name, decision = excluded.decision, "
+            f"rationale = excluded.rationale, signed_at = excluded.signed_at, "
+            f"signature_digest = excluded.signature_digest"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                sql,
+                (
+                    case_id,
+                    role_id,
+                    spec["role_label"],
+                    tenant_id,
+                    "SIGNED",
+                    signer_name,
+                    decision,
+                    rationale,
+                    now,
+                    signature_digest,
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+        return self.get_role_signoffs(case_id)
 
     @staticmethod
     def _row_to_dict(cur: Any, row: tuple[Any, ...]) -> dict[str, Any]:

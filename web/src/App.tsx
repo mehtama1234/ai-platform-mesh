@@ -1,191 +1,184 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { apiJson, MeshHealth, TENANTS, TenantOption } from './api';
-import { ChaosWorkspace } from './components/ChaosWorkspace';
-import { ExecuteWorkspace } from './components/ExecuteWorkspace';
-import { FlywheelWorkspace } from './components/FlywheelWorkspace';
-import { HitlWorkspace } from './components/HitlWorkspace';
+import { apiJson, OverviewPayload, TENANTS } from './api';
+import { OverviewStep } from './components/OverviewStep';
+import { TryLiveStep } from './components/TryLiveStep';
+import { StressTestStep } from './components/StressTestStep';
+import { SignOffStep } from './components/SignOffStep';
 
-type TabId = 'execute' | 'chaos' | 'hitl' | 'flywheel';
-type ThemeId = 'research-light' | 'research-dark';
+type StepId = 1 | 2 | 3 | 4;
 
-const TABS: Array<{ id: TabId; label: string }> = [
-  { id: 'execute', label: 'Live Execution' },
-  { id: 'chaos', label: 'Chaos & Failover' },
-  { id: 'hitl', label: 'Clinician HITL & Audit Vault' },
-  { id: 'flywheel', label: 'DPO Flywheel & Traces' },
+const STEPS: Array<{ id: StepId; label: string; short: string; question: string }> = [
+  { id: 1, label: '1. Overview', short: '1. Overview', question: 'What does this system do, and is it ready?' },
+  { id: 2, label: '2. Try Live', short: '2. Try Live', question: 'Watch every check happen in real time' },
+  { id: 3, label: '3. Stress Test', short: '3. Stress Test', question: 'Prove it holds up under attack & outage' },
+  { id: 4, label: '4. Sign-Off', short: '4. Sign-Off', question: 'Who still needs to sign off, and how does it improve?' },
 ];
-
-const SERVICE_ORDER = [
-  { key: 'trustplane-firewall', label: 'TrustPlane' },
-  { key: 'inferlens-bench', label: 'InferLens' },
-  { key: 'vericite-rag', label: 'VeriCite' },
-  { key: 'clinical-audit-workbench', label: 'Clinical Audit' },
-  { key: 'dataforge-align', label: 'DataForge' },
-];
-
-function parseHashTab(): TabId {
-  const h = window.location.hash.replace(/^#/, '');
-  if (h === 'execute' || h === 'chaos' || h === 'hitl' || h === 'flywheel') {
-    return h;
-  }
-  return 'execute';
-}
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<TabId>(parseHashTab);
-  const [theme, setTheme] = useState<ThemeId>('research-light');
-  const [tenant, setTenant] = useState<TenantOption>(TENANTS[0]);
-  const [health, setHealth] = useState<MeshHealth | null>(null);
+  const [step, setStep] = useState<StepId>(1);
+  const [theme, setTheme] = useState<'research-light' | 'research-dark'>('research-light');
+  const [techMode, setTechMode] = useState<boolean>(false);
+  const [tenantId, setTenantId] = useState<string>(TENANTS[0].id);
+  const [overview, setOverview] = useState<OverviewPayload | null>(null);
+
+  const activeTenant = TENANTS.find((t) => t.id === tenantId) ?? TENANTS[0];
+
+  const fetchOverview = useCallback(async () => {
+    try {
+      const data = await apiJson<OverviewPayload>('/v1/mesh/overview', '');
+      setOverview(data);
+    } catch {
+      // Keep previous overview snapshot if a background poll blips
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
   useEffect(() => {
-    const onHash = () => setTab(parseHashTab());
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+    fetchOverview();
+  }, [fetchOverview]);
 
-  const selectTab = (next: TabId) => {
-    setTab(next);
-    window.location.hash = `#${next}`;
-  };
-
-  const refreshHealth = useCallback(async () => {
-    try {
-      const h = await apiJson<MeshHealth>('/v1/mesh/health', '');
-      setHealth(h);
-    } catch {
-      // ignore transient poll error
-    }
-  }, []);
-
+  // Keyboard shortcuts 1-4 to switch steps when not typing in an input
   useEffect(() => {
-    void refreshHealth();
-    const timer = window.setInterval(() => {
-      void refreshHealth();
-    }, 8000);
-    return () => window.clearInterval(timer);
-  }, [refreshHealth]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '1') setStep(1);
+      else if (e.key === '2') setStep(2);
+      else if (e.key === '3') setStep(3);
+      else if (e.key === '4') setStep(4);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-  const allHealthy = health?.status === 'ok';
+  const currentStepMeta = STEPS.find((s) => s.id === step) ?? STEPS[0];
 
   return (
-    <div className="studio-shell">
-      <header className="masthead">
-        <div className="masthead-top">
-          <div className="brand-block">
-            <span
-              className={`brand-mark ${health && !allHealthy ? 'degraded' : ''}`}
-              aria-hidden="true"
-            />
-            <div>
-              <h1 className="brand-title">AI Platform Mesh</h1>
-              <div className="brand-sub">Signal Desk Command Studio · 5-Hop Control Plane</div>
-            </div>
-          </div>
-
-          <div className="controls-bar">
-            <label htmlFor="tenant-select" className="section-kicker">
-              Tenant
-            </label>
-            <select
-              id="tenant-select"
-              data-testid="tenant-select"
-              style={{ width: 'auto', minWidth: 165 }}
-              value={tenant.id}
-              onChange={(e) => {
-                const found = TENANTS.find((t) => t.id === e.target.value);
-                if (found) setTenant(found);
-              }}
-            >
-              {TENANTS.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.id} ({t.tier})
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              className="btn"
-              data-testid="theme-toggle-btn"
-              onClick={() =>
-                setTheme((prev) =>
-                  prev === 'research-light' ? 'research-dark' : 'research-light'
-                )
-              }
-            >
-              {theme === 'research-light' ? 'Dark Slate' : 'Light Alabaster'}
-            </button>
-
-            <a
-              href="/metrics"
-              className="badge"
-              style={{ textDecoration: 'none' }}
-              target="_blank"
-              rel="noreferrer"
-            >
-              /metrics
-            </a>
-          </div>
+    <div>
+      {/* Slim single-line top bar (<= 48px on desktop, zero wrapped links) */}
+      <header className="topbar" data-testid="topbar">
+        <div className="topbar__brand">
+          <span className="topbar__mark" aria-hidden="true" />
+          <span>AI Platform Mesh</span>
         </div>
 
-        <div className="health-strip" data-testid="health-strip">
-          <div className="service-pills">
-            <span className="svc-pill">
-              <span className="svc-dot" />
-              Mesh Control Plane
-            </span>
-            {SERVICE_ORDER.map((svc) => {
-              const info = health?.services?.[svc.key];
-              const ok = Boolean(info?.healthy);
-              return (
-                <span key={svc.key} className="svc-pill">
-                  <span className={`svc-dot ${info && !ok ? 'down' : ''}`} />
-                  {svc.label}
-                  {info ? ` · ${info.latency_ms.toFixed(0)}ms` : ''}
-                </span>
-              );
-            })}
-          </div>
-          <span className={`badge ${allHealthy ? 'ok' : 'warn'}`} data-testid="mesh-status-badge">
-            {health
-              ? `${health.status.toUpperCase()} (${health.healthy_services + 1}/${health.total_services + 1} SERVICES)`
-              : 'PROBING MESH...'}
-          </span>
-        </div>
-
-        <nav className="nav-tabs" aria-label="Studio Workspaces">
-          {TABS.map((t) => (
+        <nav className="topbar__nav" aria-label="Primary steps">
+          {STEPS.map((s) => (
             <button
-              key={t.id}
+              key={s.id}
               type="button"
-              className={`nav-tab ${tab === t.id ? 'active' : ''}`}
-              data-testid={`tab-${t.id}`}
-              onClick={() => selectTab(t.id)}
+              className={`topbar__step ${step === s.id ? 'is-active' : ''}`}
+              data-testid={`step-nav-${s.id}`}
+              aria-current={step === s.id ? 'page' : undefined}
+              onClick={() => setStep(s.id)}
             >
-              {t.label}
+              {s.label}
             </button>
           ))}
         </nav>
+
+        <div className="topbar__tools">
+          <button
+            type="button"
+            className="topbar__btn"
+            data-testid="tech-mode-toggle"
+            aria-pressed={techMode}
+            onClick={() => setTechMode((v) => !v)}
+          >
+            {techMode ? 'Technical codes' : 'Plain words'}
+          </button>
+          <button
+            type="button"
+            className="topbar__btn"
+            data-testid="theme-toggle-btn"
+            aria-pressed={theme === 'research-dark'}
+            onClick={() =>
+              setTheme((t) => (t === 'research-light' ? 'research-dark' : 'research-light'))
+            }
+          >
+            {theme === 'research-light' ? 'Dark' : 'Light'}
+          </button>
+        </div>
       </header>
 
-      <main className="studio-main">
-        {tab === 'execute' && (
-          <ExecuteWorkspace apiKey={tenant.apiKey} onComplete={() => void refreshHealth()} />
+      {/* Whisper-quiet Step N of 4 context strip */}
+      <div className="context-strip">
+        <div className="context-strip__left">
+          <span data-testid="step-counter">Step {step} of 4</span>
+          <span>·</span>
+          <span>{currentStepMeta.question}</span>
+        </div>
+        <div className="context-strip__right">
+          <label htmlFor="tenant-select" style={{ fontFamily: 'var(--font-label)', fontSize: 14, color: 'var(--muted)' }}>
+            {techMode ? 'Tenant:' : 'Workspace:'}
+          </label>
+          <select
+            id="tenant-select"
+            className="context-strip__select"
+            data-testid="tenant-select"
+            value={tenantId}
+            onChange={(e) => setTenantId(e.target.value)}
+          >
+            {TENANTS.map((t) => (
+              <option key={t.id} value={t.id}>
+                {techMode ? `${t.label} (${t.id})` : t.plainLabel}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="double-rule" />
+
+      <main className="shell">
+        {step === 1 && (
+          <OverviewStep
+            overview={overview}
+            techMode={techMode}
+            onStartLive={() => setStep(2)}
+          />
         )}
-        {tab === 'chaos' && (
-          <ChaosWorkspace apiKey={tenant.apiKey} onUpdated={() => void refreshHealth()} />
+        {step === 2 && (
+          <TryLiveStep
+            apiKey={activeTenant.apiKey}
+            techMode={techMode}
+            onRefreshOverview={fetchOverview}
+          />
         )}
-        {tab === 'hitl' && (
-          <HitlWorkspace apiKey={tenant.apiKey} onUpdated={() => void refreshHealth()} />
+        {step === 3 && (
+          <StressTestStep
+            apiKey={activeTenant.apiKey}
+            techMode={techMode}
+            metrics={overview?.metrics ?? null}
+            onRefreshOverview={fetchOverview}
+          />
         )}
-        {tab === 'flywheel' && (
-          <FlywheelWorkspace apiKey={tenant.apiKey} onUpdated={() => void refreshHealth()} />
+        {step === 4 && (
+          <SignOffStep
+            apiKey={activeTenant.apiKey}
+            techMode={techMode}
+            onRefreshOverview={fetchOverview}
+          />
         )}
       </main>
+
+      {/* Sticky mobile bottom 4-step bar */}
+      <nav className="mobile-nav" aria-label="Mobile steps">
+        {STEPS.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            className={`mobile-nav__btn ${step === s.id ? 'is-active' : ''}`}
+            data-testid={`mobile-step-nav-${s.id}`}
+            onClick={() => setStep(s.id)}
+          >
+            {s.short}
+          </button>
+        ))}
+      </nav>
     </div>
   );
 };

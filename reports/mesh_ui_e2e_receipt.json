@@ -1,42 +1,66 @@
 {
-  "mode": "live_6service_playwright_e2e",
-  "timestamp_utc": "2026-12-09T21:56:49.384957+00:00",
+  "mode": "live_6service_playwright_e2e_playbook",
+  "timestamp_utc": "2026-12-09T22:41:46.995210+00:00",
   "static_integrity": {
     "static_dir": "C:\\Users\\mehta\\.gemini\\antigravity\\scratch\\ai-platform-mesh\\static",
-    "files_scanned": 3,
+    "files_scanned": 4,
+    "bundled_woff2_fonts": [
+      "fraunces-italic-Py8at3oI.woff2",
+      "fraunces-normal-ukD16Tqj.woff2",
+      "plex-condensed-500-BqaLkUoX.woff2",
+      "plex-condensed-600-CRd5VyFf.woff2",
+      "source-serif-4-BpEBLj1O.woff2",
+      "source-serif-4-italic-COu0lPwH.woff2"
+    ],
     "external_cdn_hits": 0,
     "banned_cliche_hits": 0
   },
+  "screenshots": [
+    "docs\\screenshots\\step1-dark-1440.png",
+    "docs\\screenshots\\step1-mobile-390.png",
+    "docs\\screenshots\\step1-overview-1440.png",
+    "docs\\screenshots\\step2-trylive-1440.png",
+    "docs\\screenshots\\step3-stress-1440.png",
+    "docs\\screenshots\\step4-signoff-1440.png"
+  ],
   "matrix": {
     "combinations_checked": 16,
     "horizontal_overflows": 0,
+    "green_hue_violations": 0,
+    "small_text_violations": 0,
+    "small_tap_violations": 0,
+    "max_desktop_topbar_height_px": 48,
     "console_errors": 0,
     "page_errors": 0,
     "external_requests": 0,
     "bad_asset_responses": 0,
     "wcag_aa_contrast": {
       "research-light": {
-        "body_ratio": 15.52,
-        "heading_ratio": 16.91,
-        "muted_ratio": 7.43
+        "body_ratio": 12.85,
+        "heading_ratio": 14.02,
+        "muted_ratio": 7.36
       },
       "research-dark": {
-        "body_ratio": 16.86,
-        "heading_ratio": 15.58,
-        "muted_ratio": 7.91
+        "body_ratio": 15.45,
+        "heading_ratio": 12.68,
+        "muted_ratio": 7.55
       }
     }
   },
   "interactive_e2e": {
-    "grounded_rag_outcome": "GROUNDED",
-    "traceparent_verified": "00-d2c5502b99ddba5df83c8bbb3cead110-887fc542376b08cb-01",
-    "firewall_injection_blocked": true,
-    "chaos_burst_served": "10/10",
-    "chaos_burst_dropped": 0,
-    "chaos_burst_failovers": 10,
-    "hitl_merkle_vault_badge": "MERKLE VAULT: VALID",
-    "flywheel_cleaned_winrate": "100%",
-    "flywheel_ledger_entry": "exp_0001 \u00b7 e786948499ae12fa13ff9a867712d566b69d8982d309d4fe8cc848393d0bc1c8"
+    "step1_wipe_slider_value": 65,
+    "step1_plain_tech_toggle_verified": true,
+    "step2_grounded_rag_outcome": "GROUNDED",
+    "step2_traceparent_verified": "00-4bc7c812167ad06ac19ddb4633039a84-4e1470b732ab089d-01",
+    "step2_firewall_injection_blocked": true,
+    "step3_chaos_burst_served": "10 of 10",
+    "step3_chaos_burst_dropped": 0,
+    "step3_chaos_burst_failovers": 10,
+    "step3_provenance_drawer_verified": true,
+    "step4_multi_role_signoff_transition": "\u25cb 0 of 3 human roles signed -> \u25cb 1 of 3 human roles signed",
+    "step4_merkle_vault_badge": "\u25cf Proof chain intact",
+    "step4_flywheel_cleaned_winrate": "100%",
+    "step4_flywheel_ledger_entry": "ba3c146df30f782cb60f72900ff9ada2364dc72cb288358053f8e8a8337875bd"
   },
-  "receipt_sha256": "65f38f8e3a722e4b9a7974733f721c58384eb439e5b1a1d68d2185ff52441709"
+  "receipt_sha256": "37ca13fa15122229159bbda31b68d125fce412b90b643925853c0a4c96c016c2"
 }

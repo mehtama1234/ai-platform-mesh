@@ -45,26 +45,36 @@ Verified locally via `scripts/chaos_load_test.py` (`mode: local_live_6service_me
 | Multi-Tenant Trace Isolation | `tenant-alpha`: 24 traces, `tenant-clinical`: 3 traces (strictly isolated) |
 | Receipt SHA-256 | `efbbc7343bac263e4b44f0f2c71c879ec30bb7194373dd2462239f6378a945e8` |
 
-## Live Streaming Signal Desk Command Studio (`web/` -> `static/`)
+## Premium "WOW" & Clarity Studio (`web/` -> `static/`, `@mehtama1234/signal-desk-ui` v0.5.0)
 
-Compiled zero-CDN React 18 + TypeScript + Vite SPA served directly by FastAPI at `/` and `/assets/*` (with clean fallback to the inline console if `static/index.html` is absent). Features warm alabaster (`research-light`) and deep slate (`research-dark`) themes, live 6-service health strip, tenant switcher (`tenant-alpha` / `tenant-clinical`), and 4 interactive workspaces:
+Compiled zero-CDN React 18 + TypeScript + Vite SPA bundling local `.woff2` fonts (`Fraunces`, `Source Serif 4`, `IBM Plex Sans Condensed`) and `RevealPair` from `@mehtama1234/signal-desk-ui` v0.5.0 directly into `static/assets/`. Designed strictly around the **Premium "WOW" & Clarity Playbook**: warm archival ink-and-paper (`#f3ede2` / `#fbf7f0`) and warm charcoal dark (`#191614` / `#221e1b`), **zero green anywhere** (state communicated via solid/dashed/double-rule/hatched line language), **one rust focal mark (`#9a4a22`) per screen**, a slim `48px` single-line top bar with a live **`Plain words ↔ Technical codes`** toggle, and 4 human-centered steps:
 
-1. **Live Execution (`#execute`)**: Real-time 5-hop SSE pipeline (`POST /v1/mesh/execute/stream`) with preset scenarios (*Grounded RAG*, *Clinical Note with PHI*, *OWASP Prompt Injection*, *Unanswerable Query*), live latency bars, W3C `traceparent`, verified citation cards, PHI redaction pills, and firewall block / abstention callouts.
-2. **Chaos & Failover (`#chaos`)**: Live primary upstream HTTP 503 fault toggle (`POST /v1/mesh/chaos/upstream`), 10-request concurrent burst runner (`POST /v1/mesh/chaos/burst`), runtime policy threshold controls (`POST /v1/mesh/policy`), and Prometheus per-hop p50/p95 latency telemetry.
-3. **Clinician HITL & Audit Vault (`#hitl`)**: Split-pane clinician review queue (`GET /v1/mesh/hitl/queue`), 21 CFR Part 11 electronic sign-off (`POST /v1/mesh/hitl/{case_id}/sign`), live Merkle Vault verification badge (`GET /v1/mesh/hitl/verify`), and 1-click inspection ZIP export (`POST /v1/mesh/hitl/export`).
-4. **DPO Flywheel & Traces (`#flywheel`)**: Real-time SSE closed-loop alignment flywheel (`POST /v1/mesh/flywheel/stream`) with before/after holdout win-rate bars, best beta, KL divergence, hash-chained ablation ledger entry, and click-to-inspect tenant trace waterfalls (`GET /v1/mesh/traces/{trace_id}`).
+1. **1. Overview (`Step 1 of 4`)**: `Fraunces` italic-turn headline, 3-sentence layman pitch, live 6-station readiness plate, interactive **Before ↔ After Wipe (`RevealPair`)** comparing unguarded AI against the 5-gate mesh, and an explicit **"What this does not show"** scope boundary box.
+2. **2. Try Live (`Step 2 of 4`)**: Hand-crafted architectural cutaway SVG of the 5 sequential checking chambers (`Safety Door → Traffic Router → Source Checker → Human Review Vault → Learning Loop`) with 45° diagonal hatching for unrun chambers, solid/double-rule states, clickable HTML leader pins (`≥ 14px`), and live SSE streaming (`POST /v1/mesh/execute/stream`).
+3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode).
+4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, and closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure.
 
-### Verified Full-Stack Playwright E2E Matrix (`reports/mesh_ui_e2e_receipt.json`)
+### Live DPR-2 Screenshots
 
-Verified via `scripts/verify_mesh_ui.py` against all 6 live services in headless Chromium:
+| Step 1 · Overview (`1440×900` Light) | Step 2 · Architectural Cutaway (`1440×900`) |
+|---|---|
+| ![Step 1 Overview](docs/screenshots/step1-overview-1440.png) | ![Step 2 Try Live](docs/screenshots/step2-trylive-1440.png) |
+
+| Step 3 · Stress Test & Provenance Drawer | Step 4 · 3-Role Circular Stamp Seals |
+|---|---|
+| ![Step 3 Stress Test](docs/screenshots/step3-stress-1440.png) | ![Step 4 Sign-Off](docs/screenshots/step4-signoff-1440.png) |
+
+### Verified Full-Stack Playwright E2E & Playbook Guards (`reports/mesh_ui_e2e_receipt.json`)
+
+Verified via `scripts/verify_mesh_ui.py` against all 6 live services in headless Chromium (`1440×900` DPR 2 & `390×844` mobile):
 
 | Studio Verification Gate | Measured Result |
 |---|---|
-| Static Bundle Integrity | `3` compiled assets scanned, `0` external CDN URLs, `0` banned clichés |
-| Layout & Theme Matrix (`1280×800` & `390×844` × Light & Dark × 4 Views) | `16 / 16` passed, `0` horizontal overflows, `0` console/page errors, `0` external requests |
-| WCAG AA Contrast Ratio | Light: body `15.52:1`, heading `16.91:1`, muted `7.43:1` · Dark: body `16.86:1`, heading `15.58:1`, muted `7.91:1` |
-| Interactive Live E2E Flows | Grounded RAG SSE (`GROUNDED` + W3C `traceparent`), OWASP Injection (`BLOCKED_BY_FIREWALL`), Chaos 503 Burst (`10/10` served, `0` dropped, `10` failovers), Clinician HITL Sign-Off (`MERKLE VAULT: VALID`), DPO Flywheel SSE (`100%` cleaned win-rate + ledger hash) |
-| Signed Receipt SHA-256 | `65f38f8e3a722e4b9a7974733f721c58384eb439e5b1a1d68d2185ff52441709` |
+| Static Bundle Integrity | `6` bundled Signal Desk `.woff2` fonts (`Fraunces`, `Source Serif 4`, `IBM Plex Sans Condensed`), `0` external CDN URLs, `0` banned clichés |
+| Playbook Automated Guards (`16 / 16` matrix) | `0` green hue violations, `0` text `< 14px`, `0` tap targets `< 44px`, `48px` desktop topbar (`0` wrapped links), `0` horizontal overflows, `0` console/page/external errors |
+| WCAG AA Contrast Ratio | Light: body `12.85:1`, heading `14.02:1`, muted `7.36:1` · Dark: body `15.45:1`, heading `12.68:1`, muted `7.55:1` |
+| Interactive Live E2E Flows (5/5) | Step 1 Before↔After Wipe + Plain↔Technical toggle; Step 2 Grounded RAG SSE (`GROUNDED` + W3C `traceparent`) + OWASP Injection (`BLOCKED_BY_FIREWALL`); Step 3 Chaos 503 Burst (`10 of 10` served, `0` dropped, `10` failovers) + Provenance Drawer; Step 4 Multi-Role Stamp (`0 of 3` → `1 of 3`, Proof chain intact) + DPO Flywheel SSE (`100%` cleaned win-rate + ledger hash) |
+| Signed Receipt SHA-256 | `37ca13fa15122229159bbda31b68d125fce412b90b643925853c0a4c96c016c2` |
 
 ## Quickstart
 
@@ -99,6 +109,8 @@ docker compose up --build
 | `GET /` & `/assets/*` | Public | Compiled zero-CDN Signal Desk Command Studio SPA (with inline HTML fallback) |
 | `GET /health` | Public | Control-plane liveness probe |
 | `GET /v1/mesh/health` | Public | Live health probe across all 5 downstream services + telemetry snapshot |
+| `GET /v1/mesh/overview` | Public | Plain-English overview, 6-service readiness, `"what_this_does_not_show"` boundaries, and Before/After wipe payload |
+| `GET /v1/mesh/signoffs/{case_id}` & `POST .../stamp` | `X-API-Key` or `Bearer` JWT | Inspect and stamp the 3 independent human review roles (`security_reviewer`, `clinical_lead`, `compliance_officer`) with Merkle vault sync |
 | `POST /v1/auth/token` | API Key in body | Mint an HMAC-SHA256 JWT (`Bearer` token) scoped to a tenant |
 | `POST /v1/mesh/execute` | `X-API-Key` or `Bearer` JWT | Execute multi-hop pipeline (`workflow`: `rag`, `clinical`, or `chat`) with W3C `traceparent` |
 | `POST /v1/mesh/execute/stream` | `X-API-Key` or `Bearer` JWT | Real-time hop-by-hop SSE execution stream (`trace_started`, `hop_*`, `firewall_blocked`, `failover_triggered`, `citation_verified`, `abstention_triggered`, `audit_sealed`, `done`) |

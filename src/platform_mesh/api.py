@@ -86,6 +86,14 @@ class HitlExportRequest(BaseModel):
     filename: str | None = None
 
 
+class RoleStampRequest(BaseModel):
+    role_id: Literal["security_reviewer", "clinical_lead", "compliance_officer"]
+    signer_name: str = Field(..., min_length=2)
+    decision: Literal["APPROVED", "OVERRIDDEN", "ESCALATED"] = "APPROVED"
+    rationale: str = Field(..., min_length=10)
+    clinician_disposition: str | None = None
+
+
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -417,6 +425,10 @@ def create_app(
             "metrics": metrics.snapshot_summary(),
         }
 
+    @app.get("/v1/mesh/overview")
+    async def mesh_overview() -> dict[str, Any]:
+        return await orchestrator.get_overview()
+
     @app.post("/v1/auth/token")
     async def issue_token(req: TokenRequest) -> dict[str, Any]:
         token, payload = authenticator.issue_jwt(
@@ -644,6 +656,44 @@ def create_app(
         )
         trace = parse_or_create_trace(traceparent=traceparent)
         return await orchestrator.verify_hitl_vault(auth=auth_ctx, trace=trace)
+
+    @app.get("/v1/mesh/signoffs/{case_id}")
+    async def get_case_signoffs(
+        case_id: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        return orchestrator.get_case_signoffs(case_id)
+
+    @app.post("/v1/mesh/signoffs/{case_id}/stamp")
+    async def stamp_case_signoff(
+        case_id: str,
+        req: RoleStampRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        return await orchestrator.stamp_role_signoff(
+            auth=auth_ctx,
+            trace=trace,
+            case_id=case_id,
+            role_id=req.role_id,
+            signer_name=req.signer_name,
+            decision=req.decision,
+            rationale=req.rationale,
+            clinician_disposition=req.clinician_disposition,
+        )
 
     @app.post("/v1/mesh/hitl/export")
     async def hitl_export(

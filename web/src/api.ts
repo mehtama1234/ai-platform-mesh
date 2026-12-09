@@ -1,6 +1,7 @@
 export interface TenantOption {
   id: string;
   label: string;
+  plainLabel: string;
   apiKey: string;
   tier: string;
 }
@@ -9,31 +10,27 @@ export const TENANTS: TenantOption[] = [
   {
     id: 'tenant-alpha',
     label: 'Alpha Research Org',
+    plainLabel: 'General Research Desk',
     apiKey: 'mesh-key-alpha-dev',
     tier: 'enterprise',
   },
   {
     id: 'tenant-clinical',
     label: 'Clinical Operations Unit',
+    plainLabel: 'Clinical Review Desk',
     apiKey: 'mesh-key-clinical-dev',
     tier: 'regulated',
   },
 ];
 
-export interface MeshHealth {
-  status: string;
-  healthy_services: number;
-  total_services: number;
-  services: Record<
-    string,
-    {
-      healthy: boolean;
-      url: string;
-      latency_ms: number;
-      error?: string;
-    }
-  >;
-  metrics: MetricsSnapshot;
+export interface ServiceOverviewInfo {
+  healthy: boolean;
+  url: string;
+  latency_ms: number;
+  plain_name: string;
+  technical_name: string;
+  role_plain: string;
+  error?: string;
 }
 
 export interface MetricsSnapshot {
@@ -60,6 +57,34 @@ export interface RuntimePolicy {
   abstain_on_low_support: boolean;
   firewall_mode: 'enforce' | 'audit';
   clinical_escalate_red_flags: boolean;
+}
+
+export interface OverviewPayload {
+  status: string;
+  healthy_services: number;
+  total_services: number;
+  services: Record<string, ServiceOverviewInfo>;
+  metrics: MetricsSnapshot;
+  policy: RuntimePolicy;
+  plain_pitch: string[];
+  what_this_does_not_show: string[];
+  before_after: {
+    title: string;
+    prompt_plain: string;
+    before: {
+      label_plain: string;
+      label_tech: string;
+      text: string;
+      issues: string[];
+    };
+    after: {
+      label_plain: string;
+      label_tech: string;
+      text: string;
+      protections: string[];
+    };
+    reason: string;
+  };
 }
 
 export interface ChaosBurstSummary {
@@ -90,30 +115,28 @@ export interface SseEvent {
   data: Record<string, unknown>;
 }
 
-export interface TraceRecord {
-  trace_id: string;
-  request_id: string;
-  tenant_id: string;
-  workflow: string;
-  outcome: string;
-  status_code: number;
-  total_latency_ms: number;
-  firewall_decision: string | null;
-  inferlens_backend: string | null;
-  failover_triggered: boolean;
-  rag_abstained: boolean;
-  citation_count: number;
-  clinical_case_id: string | null;
-  phi_redactions: number;
-  created_at: string;
-  spans: Array<{
-    span_id: string;
-    hop_name: string;
-    status_code: number;
-    outcome: string;
-    latency_ms: number;
-    metadata: Record<string, unknown>;
-  }>;
+export interface RoleSignoffItem {
+  role_id: 'security_reviewer' | 'clinical_lead' | 'compliance_officer';
+  role_label: string;
+  checks: string;
+  code: string;
+  status: 'WAITING' | 'SIGNED';
+  signer_name: string | null;
+  decision: string | null;
+  rationale: string | null;
+  signed_at: string | null;
+  signature_digest: string | null;
+}
+
+export interface MultiRoleSignoffs {
+  case_id: string;
+  signed_count: number;
+  total_roles: number;
+  ready_for_release: boolean;
+  roles: RoleSignoffItem[];
+  stamped_role?: string;
+  vault_synced?: boolean;
+  signature_digest?: string;
 }
 
 export interface HitlCase {
@@ -139,6 +162,7 @@ export interface HitlCase {
     rationale: string;
     signed_at?: string;
   }>;
+  multi_role_status?: MultiRoleSignoffs | null;
 }
 
 export interface VaultVerifyResult {

@@ -71,3 +71,20 @@ CREATE TABLE IF NOT EXISTS flywheel_runs (
 
 CREATE INDEX IF NOT EXISTS idx_flywheel_runs_tenant_created
     ON flywheel_runs (tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS role_signoffs (
+    case_id TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    role_label TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SIGNED',
+    signer_name TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    signed_at TEXT NOT NULL,
+    signature_digest TEXT NOT NULL,
+    PRIMARY KEY (case_id, role_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_signoffs_case
+    ON role_signoffs (case_id);
