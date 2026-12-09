@@ -1,0 +1,102 @@
+{
+  "uid": "ai-platform-mesh-slo",
+  "title": "AI Platform Mesh — 5-Hop SLO & Safety Telemetry",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ai-platform-mesh", "slo", "prometheus"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Request Rate by Tenant & Outcome",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (tenant_id, outcome) (rate(platform_mesh_requests_total[1m]))",
+          "legendFormat": "{{tenant_id}} / {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Hop Latency p95 (seconds)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, hop) (rate(platform_mesh_hop_latency_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{hop}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Firewall Blocks (Hop 1)",
+      "gridPos": { "x": 0, "y": 8, "w": 6, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum(platform_mesh_firewall_blocks_total)",
+          "legendFormat": "blocks"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "InferLens Failovers (Hop 2)",
+      "gridPos": { "x": 6, "y": 8, "w": 6, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum(platform_mesh_failovers_total)",
+          "legendFormat": "failovers"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Calibrated Abstentions (Hop 3 & 4)",
+      "gridPos": { "x": 12, "y": 8, "w": 6, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum(platform_mesh_abstentions_total)",
+          "legendFormat": "abstentions"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Flywheel DPO Runs (Hop 5)",
+      "gridPos": { "x": 18, "y": 8, "w": 6, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum(platform_mesh_flywheel_runs_total)",
+          "legendFormat": "flywheel_runs"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Clinical Audit Events (Hop 4)",
+      "gridPos": { "x": 0, "y": 13, "w": 24, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (tenant_id, event_type) (rate(platform_mesh_audit_events_total[5m]))",
+          "legendFormat": "{{tenant_id}} / {{event_type}}"
+        }
+      ]
+    }
+  ]
+}

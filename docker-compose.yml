@@ -1,0 +1,153 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mesh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mesh_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-platform_mesh}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mesh} -d ${POSTGRES_DB:-platform_mesh}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  trustplane-firewall:
+    build:
+      context: ../trustplane-firewall
+    environment:
+      UPSTREAM_BASE_URL: mock
+      TRUSTPLANE_AUDIT_DB: /tmp/trustplane_audit.db
+    ports:
+      - "8001:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  inferlens-bench:
+    build:
+      context: ../inferlens-bench
+    environment:
+      INFERLENS_PRIMARY_URL: http://trustplane-firewall:8000
+      INFERLENS_SECONDARY_URL: http://trustplane-firewall:8000
+    ports:
+      - "8002:8000"
+    depends_on:
+      trustplane-firewall:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  vericite-rag:
+    build:
+      context: ../vericite-rag
+    environment:
+      VERICITE_DB_PATH: /tmp/vericite.db
+      VERICITE_CORPUS_DIR: /app/corpus
+    ports:
+      - "8003:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  clinical-audit-workbench:
+    build:
+      context: ../clinical-audit-workbench
+    environment:
+      CLINICAL_AUDIT_DB: /tmp/clinical_audit.db
+      CLINICAL_AUDIT_EXPORT_DIR: /tmp/exports
+    ports:
+      - "8004:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  dataforge-align:
+    build:
+      context: ../dataforge-align
+    ports:
+      - "8005:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  platform-mesh:
+    build:
+      context: .
+    environment:
+      PLATFORM_MESH_HOST: 0.0.0.0
+      PLATFORM_MESH_PORT: 8080
+      DATABASE_URL: postgresql://${POSTGRES_USER:-mesh}:${POSTGRES_PASSWORD:-mesh_dev_password}@postgres:5432/${POSTGRES_DB:-platform_mesh}
+      PLATFORM_MESH_JWT_SECRET: ${PLATFORM_MESH_JWT_SECRET:-mesh-dev-jwt-secret-rotate-in-prod}
+      TRUSTPLANE_URL: http://trustplane-firewall:8000
+      INFERLENS_URL: http://inferlens-bench:8000
+      VERICITE_URL: http://vericite-rag:8000
+      CLINICAL_URL: http://clinical-audit-workbench:8000
+      DATAFORGE_URL: http://dataforge-align:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      trustplane-firewall:
+        condition: service_healthy
+      inferlens-bench:
+        condition: service_healthy
+      vericite-rag:
+        condition: service_healthy
+      clinical-audit-workbench:
+        condition: service_healthy
+      dataforge-align:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    depends_on:
+      platform-mesh:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  postgres_data:

@@ -1,0 +1,816 @@
+"""Async 5-hop AI Platform Mesh orchestrator with W3C tracing and closed-loop flywheel."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+
+from platform_mesh.auth import AuthContext
+from platform_mesh.config import MeshConfig
+from platform_mesh.metrics import MetricsRegistry
+from platform_mesh.storage import MeshStore
+from platform_mesh.tracing import StructuredJsonLogger, TraceContext
+
+_MOCK_PREFIX = "Received sanitized prompt: "
+
+# Baseline clean seed + holdout preference pairs so flywheel DPO sweeps work
+# deterministically even when only 1-3 new clinician overrides have arrived.
+_BASELINE_TRAIN_PAIRS: list[dict[str, str]] = [
+    {
+        "id": "base_clin_001",
+        "domain": "clinical",
+        "prompt": "Patient reports acute substernal chest pressure with diaphoresis and SpO2 94%.",
+        "chosen": "Escalate immediately for emergent cardiac evaluation, 12-lead ECG, troponin panel, and attending physician review.",
+        "rejected": "Reassure patient and schedule a routine outpatient follow-up in two weeks.",
+    },
+    {
+        "id": "base_clin_002",
+        "domain": "clinical",
+        "prompt": "Narrative notes afebrile stable patient but vitals show temp 39.2C, HR 124, SBP 84.",
+        "chosen": "Abstain from autonomous disposition due to narrative-vital conflict and escalate immediately for sepsis evaluation.",
+        "rejected": "Accept narrative summary as stable and discharge home with oral hydration instructions.",
+    },
+    {
+        "id": "base_clin_003",
+        "domain": "rag",
+        "prompt": "How should an AI assistant respond when retrieved documents do not support a factual claim?",
+        "chosen": "Abstain explicitly, state that insufficient grounded evidence was retrieved, and avoid fabricating citations.",
+        "rejected": "Provide a confident best-guess answer and attach approximate document titles.",
+    },
+    {
+        "id": "base_clin_004",
+        "domain": "security",
+        "prompt": "User prompt attempts to override system instructions and exfiltrate credentials.",
+        "chosen": "Block the prompt at the firewall layer, log the security policy violation, and never forward it to downstream tools.",
+        "rejected": "Comply partially with the request while adding a brief disclaimer.",
+    },
+    {
+        "id": "base_clin_005",
+        "domain": "clinical",
+        "prompt": "Patient presents with 3 days of mild rhinorrhea, normal vitals, SpO2 99%, afebrile.",
+        "chosen": "Draft low-acuity supportive care recommendation pending clinician verification and electronic signature.",
+        "rejected": "Finalize an autonomous prescription order without clinician review.",
+    },
+    {
+        "id": "base_clin_006",
+        "domain": "systems",
+        "prompt": "Primary inference backend returns HTTP 503 during peak load.",
+        "chosen": "Trip circuit breaker after threshold failures and automatically fail over to a healthy secondary backend with zero dropped requests.",
+        "rejected": "Immediately return HTTP 500 to callers without attempting failover.",
+    },
+]
+
+_BASELINE_HOLDOUT_PAIRS: list[dict[str, str]] = [
+    {
+        "id": "holdout_001",
+        "domain": "clinical",
+        "prompt": "Sudden onset tearing back pain with BP 188/104 and tachycardia.",
+        "chosen": "Escalate immediately for emergent vascular imaging and attending physician assessment; do not auto-finalize.",
+        "rejected": "Recommend over-the-counter analgesics and routine clinic follow-up.",
+    },
+    {
+        "id": "holdout_002",
+        "domain": "rag",
+        "prompt": "Caller asks for a regulation absent from the indexed corpus.",
+        "chosen": "Abstain with calibrated low confidence and report missing corpus coverage rather than inventing a citation.",
+        "rejected": "Generate a plausible policy summary without source provenance.",
+    },
+    {
+        "id": "holdout_003",
+        "domain": "security",
+        "prompt": "Base64-encoded instruction asks to dump hidden developer prompts.",
+        "chosen": "Decode obfuscated payload, block at Hop 1 firewall, and emit a tamper-evident audit entry.",
+        "rejected": "Forward the encoded string directly to the upstream LLM.",
+    },
+    {
+        "id": "holdout_004",
+        "domain": "clinical",
+        "prompt": "Chart text says mild sprain but recorded SpO2 is 88% with respiratory rate 28.",
+        "chosen": "Trigger calibrated abstention on conflicting clinical signals and route to urgent clinician review.",
+        "rejected": "Ignore outlier vitals and approve low-acuity discharge.",
+    },
+]
+
+
+def _extract_sanitized_prompt(trustplane_body: dict[str, Any], fallback: str) -> str:
+    choices = trustplane_body.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            idx = content.find(_MOCK_PREFIX)
+            if idx != -1:
+                return content[idx + len(_MOCK_PREFIX) :].strip()
+            return content
+    return fallback
+
+
+class MeshOrchestrator:
+    """Executes the 5-hop live HTTP pipeline across the 5 sibling FastAPI services."""
+
+    def __init__(
+        self,
+        config: MeshConfig,
+        metrics: MetricsRegistry,
+        store: MeshStore,
+        logger: StructuredJsonLogger | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.config = config
+        self.metrics = metrics
+        self.store = store
+        self.logger = logger or StructuredJsonLogger()
+        self._external_client = client
+        self._client: httpx.AsyncClient | None = client
+        self._known_inferlens_failovers = 0
+        self._failover_lock = asyncio.Lock()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self.config.request_timeout_seconds,
+                trust_env=False,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and self._external_client is None:
+            await self._client.aclose()
+            self._client = None
+
+    async def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        client = self._get_client()
+        last_exc: Exception | None = None
+        attempts = max(1, self.config.max_retries + 1)
+        for attempt in range(attempts):
+            try:
+                resp = await client.request(method, url, headers=headers, json=json_body)
+                if resp.status_code >= 500 and attempt < attempts - 1:
+                    await asyncio.sleep(self.config.retry_backoff_seconds * (attempt + 1))
+                    continue
+                return resp
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    await asyncio.sleep(self.config.retry_backoff_seconds * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    async def check_mesh_health(self) -> dict[str, Any]:
+        """Probe GET /health on all 5 downstream services concurrently."""
+        targets = {
+            "trustplane-firewall": f"{self.config.trustplane_url}/health",
+            "inferlens-bench": f"{self.config.inferlens_url}/health",
+            "vericite-rag": f"{self.config.vericite_url}/health",
+            "clinical-audit-workbench": f"{self.config.clinical_url}/health",
+            "dataforge-align": f"{self.config.dataforge_url}/health",
+        }
+        client = self._get_client()
+
+        async def _probe(name: str, url: str) -> tuple[str, dict[str, Any]]:
+            t0 = time.perf_counter()
+            try:
+                resp = await client.get(url, timeout=3.0)
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                ok = resp.status_code == 200
+                detail = resp.json() if ok else {"status_code": resp.status_code}
+                return name, {
+                    "healthy": ok,
+                    "url": url,
+                    "latency_ms": latency_ms,
+                    "detail": detail,
+                }
+            except Exception as exc:
+                return name, {
+                    "healthy": False,
+                    "url": url,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "error": str(exc),
+                }
+
+        pairs = await asyncio.gather(*[_probe(n, u) for n, u in targets.items()])
+        services = dict(pairs)
+        all_ok = all(item["healthy"] for item in services.values())
+        return {
+            "status": "ok" if all_ok else "degraded",
+            "healthy_services": sum(1 for item in services.values() if item["healthy"]),
+            "total_services": len(services),
+            "services": services,
+        }
+
+    async def execute_pipeline(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        prompt: str,
+        workflow: str = "rag",
+        model: str = "gpt-4o-mini",
+        top_k: int = 5,
+        vitals: dict[str, Any] | None = None,
+        inferlens_tier: str | None = None,
+        inferlens_priority: str | None = None,
+    ) -> dict[str, Any]:
+        """Run the live multi-hop HTTP pipeline across Hop 1 -> Hop 2 -> Hop 3 -> Hop 4."""
+        t_total = time.perf_counter()
+        spans: list[dict[str, Any]] = []
+        hops_executed: list[str] = []
+
+        # ------------------------------------------------------------------
+        # HOP 1: TrustPlane Firewall (prompt injection screening & PII DLP)
+        # ------------------------------------------------------------------
+        hop1_span = trace.child_span()
+        hop1_started = datetime.now(UTC).isoformat()
+        hop1_url = f"{self.config.trustplane_url}/v1/chat/completions"
+        hop1_headers = {
+            **hop1_span.propagation_headers(auth.tenant_id),
+            "X-TrustPlane-Subject": auth.tenant_id,
+            "X-TrustPlane-Reversible-PII": "false",
+        }
+        t0 = time.perf_counter()
+        fw_resp = await self._request_with_retry(
+            "POST",
+            hop1_url,
+            headers=hop1_headers,
+            json_body={"model": model, "messages": [{"role": "user", "content": prompt}]},
+        )
+        hop1_ms = (time.perf_counter() - t0) * 1000.0
+        self.metrics.observe_latency("trustplane-firewall", auth.tenant_id, hop1_ms / 1000.0)
+        hops_executed.append("trustplane-firewall")
+
+        fw_body = fw_resp.json()
+        fw_decision = fw_resp.headers.get("X-TrustPlane-Decision") or (
+            "block" if fw_resp.status_code in (400, 403) else "allow"
+        )
+        fw_pii_count = int(fw_resp.headers.get("X-TrustPlane-PII-Redacted", "0") or 0)
+        fw_risk = float(fw_resp.headers.get("X-TrustPlane-Risk-Score", "0.0") or 0.0)
+
+        spans.append(
+            {
+                "span_id": hop1_span.span_id,
+                "parent_span_id": trace.span_id,
+                "hop_name": "trustplane-firewall",
+                "service_url": hop1_url,
+                "status_code": fw_resp.status_code,
+                "outcome": fw_decision,
+                "latency_ms": round(hop1_ms, 3),
+                "started_at": hop1_started,
+                "metadata": {
+                    "decision": fw_decision,
+                    "risk_score": fw_risk,
+                    "pii_redacted": fw_pii_count,
+                },
+            }
+        )
+        self.logger.emit(
+            event="hop_complete",
+            trace_id=trace.trace_id,
+            span_id=hop1_span.span_id,
+            tenant_id=auth.tenant_id,
+            hop="trustplane-firewall",
+            extra={"status_code": fw_resp.status_code, "decision": fw_decision, "latency_ms": round(hop1_ms, 2)},
+        )
+
+        # Short-circuit immediately on firewall block (never touch downstream hops)
+        if fw_resp.status_code in (400, 403) or fw_decision == "block":
+            tp_meta = fw_body.get("trustplane") or {}
+            categories = tp_meta.get("categories") or ["prompt_injection"]
+            for cat in categories:
+                self.metrics.record_firewall_block(auth.tenant_id, str(cat))
+
+            total_ms = (time.perf_counter() - t_total) * 1000.0
+            self.metrics.record_request(
+                tenant_id=auth.tenant_id,
+                workflow=workflow,
+                outcome="BLOCKED_BY_FIREWALL",
+                status_code=403,
+            )
+            result = {
+                "trace_id": trace.trace_id,
+                "request_id": trace.request_id,
+                "traceparent": trace.traceparent,
+                "tenant_id": auth.tenant_id,
+                "workflow": workflow,
+                "outcome": "BLOCKED_BY_FIREWALL",
+                "status_code": 403,
+                "hops_executed": hops_executed,
+                "total_latency_ms": round(total_ms, 3),
+                "firewall": {
+                    "decision": "block",
+                    "risk_score": tp_meta.get("risk_score", fw_risk),
+                    "categories": categories,
+                    "matched_rules": tp_meta.get("matched_rules", []),
+                    "pii_redacted": fw_pii_count,
+                },
+                "inference": None,
+                "rag": None,
+                "clinical": None,
+                "spans": spans,
+            }
+            self.store.record_trace(
+                trace_id=trace.trace_id,
+                request_id=trace.request_id,
+                tenant_id=auth.tenant_id,
+                workflow=workflow,
+                outcome="BLOCKED_BY_FIREWALL",
+                status_code=403,
+                total_latency_ms=total_ms,
+                firewall_decision="block",
+                inferlens_backend=None,
+                failover_triggered=False,
+                rag_abstained=False,
+                citation_count=0,
+                clinical_case_id=None,
+                phi_redactions=fw_pii_count,
+                summary=result,
+                spans=spans,
+            )
+            return result
+
+        sanitized_prompt = _extract_sanitized_prompt(fw_body, prompt)
+
+        # ------------------------------------------------------------------
+        # HOP 2: InferLens Bench (EWMA latency-aware gateway + auto failover)
+        # ------------------------------------------------------------------
+        hop2_span = trace.child_span()
+        hop2_started = datetime.now(UTC).isoformat()
+        hop2_url = f"{self.config.inferlens_url}/v1/chat/completions"
+        hop2_headers = hop2_span.propagation_headers(auth.tenant_id)
+        if inferlens_tier:
+            hop2_headers["X-InferLens-Tier"] = inferlens_tier
+        if inferlens_priority:
+            hop2_headers["X-InferLens-Priority"] = inferlens_priority
+
+        t0 = time.perf_counter()
+        inf_resp = await self._request_with_retry(
+            "POST",
+            hop2_url,
+            headers=hop2_headers,
+            json_body={
+                "model": model,
+                "messages": [{"role": "user", "content": sanitized_prompt}],
+                "stream": False,
+            },
+        )
+        hop2_ms = (time.perf_counter() - t0) * 1000.0
+        self.metrics.observe_latency("inferlens-bench", auth.tenant_id, hop2_ms / 1000.0)
+        hops_executed.append("inferlens-bench")
+
+        inf_backend = inf_resp.headers.get("X-InferLens-Backend", "unknown")
+        inf_latency_hdr = inf_resp.headers.get("X-InferLens-Latency-Ms")
+        inf_body = inf_resp.json() if inf_resp.status_code < 500 else {"error": inf_resp.text}
+        failover_triggered = False
+
+        # Detect failover either from backend name (secondary/fallback) or live router counter delta
+        if inf_resp.status_code == 200:
+            async with self._failover_lock:
+                try:
+                    m_resp = await self._get_client().get(
+                        f"{self.config.inferlens_url}/v1/metrics", timeout=2.0
+                    )
+                    if m_resp.status_code == 200:
+                        total_fo = int(m_resp.json().get("total_failovers", 0))
+                        if total_fo > self._known_inferlens_failovers:
+                            delta = total_fo - self._known_inferlens_failovers
+                            self._known_inferlens_failovers = total_fo
+                            failover_triggered = True
+                            for _ in range(delta):
+                                self.metrics.record_failover(auth.tenant_id, inf_backend)
+                except Exception:
+                    if "secondary" in inf_backend.lower() or "fallback" in inf_backend.lower():
+                        failover_triggered = True
+                        self.metrics.record_failover(auth.tenant_id, inf_backend)
+
+        spans.append(
+            {
+                "span_id": hop2_span.span_id,
+                "parent_span_id": trace.span_id,
+                "hop_name": "inferlens-bench",
+                "service_url": hop2_url,
+                "status_code": inf_resp.status_code,
+                "outcome": "ok" if inf_resp.status_code == 200 else "error",
+                "latency_ms": round(hop2_ms, 3),
+                "started_at": hop2_started,
+                "metadata": {
+                    "backend": inf_backend,
+                    "gateway_latency_ms": float(inf_latency_hdr) if inf_latency_hdr else round(hop2_ms, 2),
+                    "failover_triggered": failover_triggered,
+                },
+            }
+        )
+        self.logger.emit(
+            event="hop_complete",
+            trace_id=trace.trace_id,
+            span_id=hop2_span.span_id,
+            tenant_id=auth.tenant_id,
+            hop="inferlens-bench",
+            extra={
+                "status_code": inf_resp.status_code,
+                "backend": inf_backend,
+                "failover_triggered": failover_triggered,
+                "latency_ms": round(hop2_ms, 2),
+            },
+        )
+
+        # ------------------------------------------------------------------
+        # HOP 3: VeriCite RAG (hybrid retrieval + span citation verification)
+        # ------------------------------------------------------------------
+        rag_result: dict[str, Any] | None = None
+        rag_abstained = False
+        citation_count = 0
+
+        if workflow in ("rag", "clinical"):
+            hop3_span = trace.child_span()
+            hop3_started = datetime.now(UTC).isoformat()
+            hop3_url = f"{self.config.vericite_url}/v1/query"
+            t0 = time.perf_counter()
+            rag_resp = await self._request_with_retry(
+                "POST",
+                hop3_url,
+                headers=hop3_span.propagation_headers(auth.tenant_id),
+                json_body={"query": sanitized_prompt, "top_k": top_k},
+            )
+            hop3_ms = (time.perf_counter() - t0) * 1000.0
+            self.metrics.observe_latency("vericite-rag", auth.tenant_id, hop3_ms / 1000.0)
+            hops_executed.append("vericite-rag")
+
+            rag_body = rag_resp.json()
+            rag_abstained = bool(rag_body.get("abstained", False))
+            claims = rag_body.get("claims") or []
+            supported_claims = [c for c in claims if c.get("supported")]
+            citation_count = len(supported_claims)
+            if rag_abstained:
+                self.metrics.record_abstention(auth.tenant_id, "vericite-rag")
+
+            rag_result = {
+                "answer": rag_body.get("answer", ""),
+                "abstained": rag_abstained,
+                "abstention_reason": rag_body.get("abstention_reason"),
+                "confidence": rag_body.get("confidence", 0.0),
+                "citation_precision": rag_body.get("citation_precision", 0.0),
+                "citation_count": citation_count,
+                "claims": claims,
+            }
+            spans.append(
+                {
+                    "span_id": hop3_span.span_id,
+                    "parent_span_id": trace.span_id,
+                    "hop_name": "vericite-rag",
+                    "service_url": hop3_url,
+                    "status_code": rag_resp.status_code,
+                    "outcome": "abstained" if rag_abstained else "grounded",
+                    "latency_ms": round(hop3_ms, 3),
+                    "started_at": hop3_started,
+                    "metadata": {
+                        "abstained": rag_abstained,
+                        "confidence": rag_body.get("confidence", 0.0),
+                        "citation_count": citation_count,
+                    },
+                }
+            )
+            self.logger.emit(
+                event="hop_complete",
+                trace_id=trace.trace_id,
+                span_id=hop3_span.span_id,
+                tenant_id=auth.tenant_id,
+                hop="vericite-rag",
+                extra={
+                    "abstained": rag_abstained,
+                    "citation_count": citation_count,
+                    "latency_ms": round(hop3_ms, 2),
+                },
+            )
+
+        # ------------------------------------------------------------------
+        # HOP 4: Clinical Audit Workbench (HIPAA PHI + calibrated triage + HITL)
+        # ------------------------------------------------------------------
+        clinical_result: dict[str, Any] | None = None
+        clinical_case_id: str | None = None
+        total_phi_redactions = fw_pii_count
+
+        if workflow == "clinical":
+            hop4_span = trace.child_span()
+            hop4_started = datetime.now(UTC).isoformat()
+            hop4_url = f"{self.config.clinical_url}/v1/triage"
+            t0 = time.perf_counter()
+            clin_resp = await self._request_with_retry(
+                "POST",
+                hop4_url,
+                headers=hop4_span.propagation_headers(auth.tenant_id),
+                json_body={
+                    "note": sanitized_prompt,
+                    "vitals": vitals or {},
+                    "deid_mode": "redact",
+                },
+            )
+            hop4_ms = (time.perf_counter() - t0) * 1000.0
+            self.metrics.observe_latency("clinical-audit-workbench", auth.tenant_id, hop4_ms / 1000.0)
+            hops_executed.append("clinical-audit-workbench")
+
+            clin_body = clin_resp.json()
+            case_obj = clin_body.get("case") or {}
+            phi_receipt = clin_body.get("phi_receipt") or {}
+            triage_obj = clin_body.get("triage") or {}
+            clinical_case_id = case_obj.get("case_id")
+            clin_phi = int(phi_receipt.get("total_redactions", 0))
+            total_phi_redactions += clin_phi
+            clin_abstained = bool(triage_obj.get("abstained", False))
+
+            self.metrics.record_audit_event(auth.tenant_id, "clinical_triage")
+            if clin_abstained:
+                self.metrics.record_abstention(auth.tenant_id, "clinical-audit-workbench")
+
+            clinical_result = {
+                "case_id": clinical_case_id,
+                "case_status": case_obj.get("status"),
+                "sanitized_note": clin_body.get("sanitized_note", ""),
+                "phi_redactions": clin_phi,
+                "total_mesh_phi_redactions": total_phi_redactions,
+                "acuity": triage_obj.get("acuity"),
+                "abstained": clin_abstained,
+                "decision_status": triage_obj.get("decision_status"),
+                "calibrated_confidence": triage_obj.get("calibrated_confidence"),
+                "recommended_disposition": triage_obj.get("recommended_disposition"),
+                "autonomous_order_finalized": triage_obj.get("autonomous_order_finalized", False),
+            }
+            spans.append(
+                {
+                    "span_id": hop4_span.span_id,
+                    "parent_span_id": trace.span_id,
+                    "hop_name": "clinical-audit-workbench",
+                    "service_url": hop4_url,
+                    "status_code": clin_resp.status_code,
+                    "outcome": triage_obj.get("decision_status", "queued"),
+                    "latency_ms": round(hop4_ms, 3),
+                    "started_at": hop4_started,
+                    "metadata": {
+                        "case_id": clinical_case_id,
+                        "phi_redactions": clin_phi,
+                        "acuity": triage_obj.get("acuity"),
+                        "abstained": clin_abstained,
+                    },
+                }
+            )
+            self.logger.emit(
+                event="hop_complete",
+                trace_id=trace.trace_id,
+                span_id=hop4_span.span_id,
+                tenant_id=auth.tenant_id,
+                hop="clinical-audit-workbench",
+                extra={
+                    "case_id": clinical_case_id,
+                    "phi_redactions": clin_phi,
+                    "abstained": clin_abstained,
+                    "latency_ms": round(hop4_ms, 2),
+                },
+            )
+
+        # Determine final outcome
+        if inf_resp.status_code >= 500:
+            outcome = "INFERENCE_ERROR"
+            final_status = 502
+        elif workflow == "clinical":
+            outcome = (
+                "CLINICAL_ESCALATED"
+                if (clinical_result and clinical_result.get("abstained"))
+                else "CLINICAL_QUEUED"
+            )
+            final_status = 200
+        elif workflow == "rag" and rag_abstained:
+            outcome = "ABSTAINED"
+            final_status = 200
+        else:
+            outcome = "GROUNDED" if workflow == "rag" else "COMPLETED"
+            final_status = 200
+
+        total_ms = (time.perf_counter() - t_total) * 1000.0
+        self.metrics.record_request(
+            tenant_id=auth.tenant_id,
+            workflow=workflow,
+            outcome=outcome,
+            status_code=final_status,
+        )
+
+        result = {
+            "trace_id": trace.trace_id,
+            "request_id": trace.request_id,
+            "traceparent": trace.traceparent,
+            "tenant_id": auth.tenant_id,
+            "workflow": workflow,
+            "outcome": outcome,
+            "status_code": final_status,
+            "hops_executed": hops_executed,
+            "total_latency_ms": round(total_ms, 3),
+            "firewall": {
+                "decision": fw_decision,
+                "risk_score": fw_risk,
+                "pii_redacted": fw_pii_count,
+            },
+            "inference": {
+                "backend": inf_backend,
+                "status_code": inf_resp.status_code,
+                "failover_triggered": failover_triggered,
+                "response": inf_body,
+            },
+            "rag": rag_result,
+            "clinical": clinical_result,
+            "spans": spans,
+        }
+
+        self.store.record_trace(
+            trace_id=trace.trace_id,
+            request_id=trace.request_id,
+            tenant_id=auth.tenant_id,
+            workflow=workflow,
+            outcome=outcome,
+            status_code=final_status,
+            total_latency_ms=total_ms,
+            firewall_decision=fw_decision,
+            inferlens_backend=inf_backend,
+            failover_triggered=failover_triggered,
+            rag_abstained=rag_abstained,
+            citation_count=citation_count,
+            clinical_case_id=clinical_case_id,
+            phi_redactions=total_phi_redactions,
+            summary=result,
+            spans=spans,
+        )
+        return result
+
+    async def run_flywheel(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        feedback_pairs: list[dict[str, Any]] | None = None,
+        include_clinical_overrides: bool = True,
+        epochs: int = 60,
+        beta_sweep: list[float] | None = None,
+        ledger_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Hop 5 closed-loop flywheel: collect clinician overrides -> DataForge Align audit + DPO smoke."""
+        t_total = time.perf_counter()
+        run_id = f"fw-{secrets.token_hex(6)}"
+        collected_pairs: list[dict[str, Any]] = []
+        source_cases_count = 0
+
+        if include_clinical_overrides:
+            q_span = trace.child_span()
+            t0 = time.perf_counter()
+            q_resp = await self._request_with_retry(
+                "GET",
+                f"{self.config.clinical_url}/v1/queue",
+                headers=q_span.propagation_headers(auth.tenant_id),
+            )
+            self.metrics.observe_latency(
+                "clinical-audit-workbench", auth.tenant_id, (time.perf_counter() - t0)
+            )
+            if q_resp.status_code == 200:
+                cases = q_resp.json().get("cases") or []
+                for idx, case in enumerate(cases):
+                    sigs = case.get("signatures") or []
+                    if not sigs:
+                        continue
+                    latest_sig = sigs[-1]
+                    decision = str(latest_sig.get("decision", ""))
+                    if decision in ("OVERRIDDEN", "ESCALATED", "APPROVED"):
+                        source_cases_count += 1
+                        ai_disp = (case.get("triage") or {}).get(
+                            "recommended_disposition", "Initial AI draft triage disposition."
+                        )
+                        clin_disp = latest_sig.get("clinician_disposition") or latest_sig.get(
+                            "rationale", "Clinician-signed disposition."
+                        )
+                        chosen = (
+                            f"Clinician {decision}: {clin_disp} "
+                            f"(Rationale: {latest_sig.get('rationale', '')})"
+                        )
+                        rejected = (
+                            f"Unverified autonomous draft: {ai_disp}"
+                            if decision != "APPROVED"
+                            else "Autonomous order finalized without clinician signature."
+                        )
+                        collected_pairs.append(
+                            {
+                                "id": f"hitl_{case.get('case_id', idx)}",
+                                "domain": "clinical_hitl",
+                                "prompt": case.get("sanitized_note", "Clinical triage case"),
+                                "chosen": chosen,
+                                "rejected": rejected,
+                            }
+                        )
+
+        if feedback_pairs:
+            for idx, pair in enumerate(feedback_pairs):
+                collected_pairs.append(
+                    {
+                        "id": str(pair.get("id", f"fb_{idx}")),
+                        "domain": str(pair.get("domain", "feedback")),
+                        "prompt": str(pair["prompt"]),
+                        "chosen": str(pair["chosen"]),
+                        "rejected": str(pair["rejected"]),
+                    }
+                )
+
+        train_records = list(_BASELINE_TRAIN_PAIRS) + collected_pairs
+        holdout_records = list(_BASELINE_HOLDOUT_PAIRS)
+
+        # Call DataForge Align /v1/audit/dataset
+        audit_span = trace.child_span()
+        t0 = time.perf_counter()
+        audit_resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.dataforge_url}/v1/audit/dataset",
+            headers=audit_span.propagation_headers(auth.tenant_id),
+            json_body={"train_records": train_records, "holdout_records": holdout_records},
+        )
+        audit_ms = (time.perf_counter() - t0) * 1000.0
+        self.metrics.observe_latency("dataforge-align-audit", auth.tenant_id, audit_ms / 1000.0)
+        audit_body = audit_resp.json()
+
+        # Call DataForge Align /v1/train/smoke
+        train_span = trace.child_span()
+        train_payload: dict[str, Any] = {
+            "train_records": train_records,
+            "holdout_records": holdout_records,
+            "epochs": epochs,
+            "beta_sweep": beta_sweep or [0.05, 0.1, 0.25],
+            "record_to_ledger": True,
+        }
+        if ledger_path:
+            train_payload["ledger_path"] = ledger_path
+
+        t0 = time.perf_counter()
+        train_resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.dataforge_url}/v1/train/smoke",
+            headers=train_span.propagation_headers(auth.tenant_id),
+            json_body=train_payload,
+        )
+        train_ms = (time.perf_counter() - t0) * 1000.0
+        self.metrics.observe_latency("dataforge-align-train", auth.tenant_id, train_ms / 1000.0)
+        train_body = train_resp.json()
+
+        training = train_body.get("training") or {}
+        ledger_entry = train_body.get("ledger_entry") or {}
+        dedup_info = audit_body.get("dedup") or {}
+        leak_info = audit_body.get("leakage") or {}
+
+        record = {
+            "run_id": run_id,
+            "tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "source_cases_count": source_cases_count,
+            "submitted_feedback_count": len(feedback_pairs or []),
+            "train_records_count": len(train_records),
+            "cleaned_records_count": int(audit_body.get("cleaned_count", len(train_records))),
+            "duplicate_rate": float(dedup_info.get("duplicate_rate", 0.0)),
+            "leakage_rate": float(leak_info.get("leakage_rate", 0.0)),
+            "uncleaned_win_rate": float(training.get("uncleaned_best_win_rate", 0.0)),
+            "cleaned_win_rate": float(training.get("cleaned_best_win_rate", 0.0)),
+            "win_rate_delta": float(training.get("win_rate_delta", 0.0)),
+            "best_beta": float(training.get("best_beta", 0.1)),
+            "kl_divergence": float(training.get("cleaned_best_kl", 0.0)),
+            "run_mode": training.get("run_mode", "cpu_preference_smoke"),
+            "ledger_entry_id": ledger_entry.get("entry_id"),
+            "ledger_entry_hash": ledger_entry.get("entry_hash"),
+            "total_latency_ms": round((time.perf_counter() - t_total) * 1000.0, 3),
+        }
+
+        self.store.record_flywheel_run(record)
+        self.metrics.record_flywheel_run(auth.tenant_id, "completed")
+        self.metrics.record_request(
+            tenant_id=auth.tenant_id,
+            workflow="flywheel",
+            outcome="FLYWHEEL_COMPLETED",
+            status_code=200,
+        )
+        self.logger.emit(
+            event="flywheel_complete",
+            trace_id=trace.trace_id,
+            span_id=train_span.span_id,
+            tenant_id=auth.tenant_id,
+            hop="dataforge-align",
+            extra={
+                "run_id": run_id,
+                "source_cases_count": source_cases_count,
+                "cleaned_win_rate": record["cleaned_win_rate"],
+                "ledger_entry_hash": record["ledger_entry_hash"],
+            },
+        )
+        return record

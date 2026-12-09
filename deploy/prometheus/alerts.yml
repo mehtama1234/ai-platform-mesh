@@ -1,0 +1,58 @@
+groups:
+  - name: ai_platform_mesh_slo_alerts
+    interval: 15s
+    rules:
+      - alert: PlatformMeshHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, hop) (rate(platform_mesh_hop_latency_seconds_bucket[5m]))
+          ) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+          slo: latency
+        annotations:
+          summary: "Platform Mesh hop p95 latency exceeded 500ms"
+          description: "Hop {{ $labels.hop }} p95 latency is {{ $value | printf \"%.3f\" }}s (threshold: 0.500s)."
+
+      - alert: PlatformMesh5xxErrorBurnRate
+        expr: |
+          (
+            sum(rate(platform_mesh_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(platform_mesh_requests_total[5m])), 1e-9)
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Platform Mesh 5xx error burn rate exceeded 1%"
+          description: "Current 5xx error ratio is {{ $value | humanizePercentage }} over the last 5m."
+
+      - alert: PlatformMeshFirewallInjectionSpike
+        expr: |
+          sum(rate(platform_mesh_firewall_blocks_total[5m])) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Elevated prompt-injection block rate at Hop 1 (TrustPlane Firewall)"
+          description: "TrustPlane Firewall is blocking {{ $value | printf \"%.2f\" }} req/s."
+
+      - alert: PlatformMeshAbstentionSpike
+        expr: |
+          (
+            sum(rate(platform_mesh_abstentions_total[5m]))
+            /
+            clamp_min(sum(rate(platform_mesh_requests_total[5m])), 1e-9)
+          ) > 0.35
+        for: 3m
+        labels:
+          severity: warning
+          category: grounding
+        annotations:
+          summary: "Calibrated abstention rate exceeded 35%"
+          description: "Abstention ratio is {{ $value | humanizePercentage }} across RAG/clinical hops."

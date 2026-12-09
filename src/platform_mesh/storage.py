@@ -1,0 +1,279 @@
+"""Durable multi-tenant trace, hop-span, and flywheel ledger store (SQLite default + Postgres ready)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from platform_mesh.config import TenantPolicy
+
+
+class MeshStore:
+    """Applies migrations/001_init.sql and persists tenant-isolated traces, spans, and flywheel runs."""
+
+    def __init__(
+        self,
+        database_url: str = "sqlite:///platform_mesh.sqlite",
+        migrations_dir: str | Path | None = None,
+    ) -> None:
+        self.database_url = database_url
+        self._is_postgres = database_url.startswith("postgresql://") or database_url.startswith(
+            "postgres://"
+        )
+        self._lock = threading.Lock()
+        self._migrations_dir = (
+            Path(migrations_dir)
+            if migrations_dir
+            else Path(__file__).resolve().parents[2] / "migrations"
+        )
+        self._conn: Any = None
+        self._sqlite_path: str | None = None
+        self._init_connection()
+        self._apply_migrations()
+
+    def _init_connection(self) -> None:
+        if self._is_postgres:
+            try:
+                import psycopg  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "PostgreSQL DATABASE_URL configured but 'psycopg' is not installed. "
+                    "Install with: pip install 'ai-platform-mesh[postgres]'"
+                ) from exc
+            self._conn = psycopg.connect(self.database_url, autocommit=True)
+            return
+
+        if self.database_url.startswith("sqlite:///"):
+            raw_path = self.database_url[len("sqlite:///") :]
+        elif self.database_url.startswith("sqlite://"):
+            raw_path = self.database_url[len("sqlite://") :]
+        else:
+            raw_path = self.database_url
+
+        if raw_path != ":memory:":
+            Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
+        self._sqlite_path = raw_path
+        self._conn = sqlite3.connect(raw_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+
+    def _apply_migrations(self) -> None:
+        sql_file = self._migrations_dir / "001_init.sql"
+        if not sql_file.exists():
+            raise FileNotFoundError(f"Migration file missing: {sql_file}")
+        sql = sql_file.read_text(encoding="utf-8")
+        with self._lock:
+            if self._is_postgres:
+                with self._conn.cursor() as cur:
+                    cur.execute(sql)
+            else:
+                self._conn.executescript(sql)
+                self._conn.commit()
+
+    def _placeholder(self) -> str:
+        return "%s" if self._is_postgres else "?"
+
+    def seed_tenants(self, tenants: dict[str, TenantPolicy]) -> None:
+        now = datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        sql = (
+            f"INSERT INTO tenants (tenant_id, display_name, tier, rate_limit_rpm, api_key_hash, created_at) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+            f"ON CONFLICT (tenant_id) DO UPDATE SET "
+            f"display_name = excluded.display_name, tier = excluded.tier, "
+            f"rate_limit_rpm = excluded.rate_limit_rpm, api_key_hash = excluded.api_key_hash"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            for t in tenants.values():
+                key_hash = hashlib.sha256(t.api_key.encode("utf-8")).hexdigest()
+                cur.execute(
+                    sql,
+                    (t.tenant_id, t.display_name, t.tier, t.rate_limit_rpm, key_hash, now),
+                )
+            if not self._is_postgres:
+                self._conn.commit()
+
+    def record_trace(
+        self,
+        *,
+        trace_id: str,
+        request_id: str,
+        tenant_id: str,
+        workflow: str,
+        outcome: str,
+        status_code: int,
+        total_latency_ms: float,
+        firewall_decision: str | None,
+        inferlens_backend: str | None,
+        failover_triggered: bool,
+        rag_abstained: bool,
+        citation_count: int,
+        clinical_case_id: str | None,
+        phi_redactions: int,
+        summary: dict[str, Any],
+        spans: list[dict[str, Any]],
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        trace_sql = (
+            f"INSERT INTO mesh_traces ("
+            f"trace_id, request_id, tenant_id, workflow, outcome, status_code, total_latency_ms, "
+            f"firewall_decision, inferlens_backend, failover_triggered, rag_abstained, "
+            f"citation_count, clinical_case_id, phi_redactions, created_at, summary_json"
+            f") VALUES ({', '.join([ph] * 16)})"
+        )
+        span_sql = (
+            f"INSERT INTO hop_spans ("
+            f"span_id, trace_id, parent_span_id, tenant_id, hop_name, service_url, "
+            f"status_code, outcome, latency_ms, started_at, metadata_json"
+            f") VALUES ({', '.join([ph] * 11)})"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                trace_sql,
+                (
+                    trace_id,
+                    request_id,
+                    tenant_id,
+                    workflow,
+                    outcome,
+                    status_code,
+                    round(total_latency_ms, 3),
+                    firewall_decision,
+                    inferlens_backend,
+                    1 if failover_triggered else 0,
+                    1 if rag_abstained else 0,
+                    citation_count,
+                    clinical_case_id,
+                    phi_redactions,
+                    now,
+                    json.dumps(summary, default=str),
+                ),
+            )
+            for sp in spans:
+                cur.execute(
+                    span_sql,
+                    (
+                        sp["span_id"],
+                        trace_id,
+                        sp.get("parent_span_id"),
+                        tenant_id,
+                        sp["hop_name"],
+                        sp["service_url"],
+                        sp["status_code"],
+                        sp["outcome"],
+                        round(float(sp["latency_ms"]), 3),
+                        sp["started_at"],
+                        json.dumps(sp.get("metadata", {}), default=str),
+                    ),
+                )
+            if not self._is_postgres:
+                self._conn.commit()
+
+    def list_traces(self, tenant_id: str, limit: int = 25) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        trace_sql = (
+            f"SELECT trace_id, request_id, tenant_id, workflow, outcome, status_code, "
+            f"total_latency_ms, firewall_decision, inferlens_backend, failover_triggered, "
+            f"rag_abstained, citation_count, clinical_case_id, phi_redactions, created_at, summary_json "
+            f"FROM mesh_traces WHERE tenant_id = {ph} ORDER BY created_at DESC LIMIT {ph}"
+        )
+        span_sql = (
+            f"SELECT span_id, trace_id, parent_span_id, hop_name, service_url, "
+            f"status_code, outcome, latency_ms, started_at, metadata_json "
+            f"FROM hop_spans WHERE trace_id = {ph} ORDER BY started_at ASC"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(trace_sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row) if not self._is_postgres else self._row_to_dict(cur, row)
+                item["failover_triggered"] = bool(item["failover_triggered"])
+                item["rag_abstained"] = bool(item["rag_abstained"])
+                item["summary"] = json.loads(item.pop("summary_json"))
+                cur.execute(span_sql, (item["trace_id"],))
+                span_rows = cur.fetchall()
+                spans = []
+                for srow in span_rows:
+                    sd = dict(srow) if not self._is_postgres else self._row_to_dict(cur, srow)
+                    sd["metadata"] = json.loads(sd.pop("metadata_json"))
+                    spans.append(sd)
+                item["spans"] = spans
+                results.append(item)
+            return results
+
+    def record_flywheel_run(self, record: dict[str, Any]) -> None:
+        now = datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        sql = (
+            f"INSERT INTO flywheel_runs ("
+            f"run_id, tenant_id, trace_id, source_cases_count, train_records_count, "
+            f"cleaned_records_count, duplicate_rate, leakage_rate, uncleaned_win_rate, "
+            f"cleaned_win_rate, win_rate_delta, best_beta, kl_divergence, "
+            f"ledger_entry_id, ledger_entry_hash, created_at, payload_json"
+            f") VALUES ({', '.join([ph] * 17)})"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                sql,
+                (
+                    record["run_id"],
+                    record["tenant_id"],
+                    record["trace_id"],
+                    record["source_cases_count"],
+                    record["train_records_count"],
+                    record["cleaned_records_count"],
+                    record["duplicate_rate"],
+                    record["leakage_rate"],
+                    record["uncleaned_win_rate"],
+                    record["cleaned_win_rate"],
+                    record["win_rate_delta"],
+                    record["best_beta"],
+                    record["kl_divergence"],
+                    record.get("ledger_entry_id"),
+                    record.get("ledger_entry_hash"),
+                    now,
+                    json.dumps(record, default=str),
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+
+    def list_flywheel_runs(self, tenant_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT run_id, tenant_id, trace_id, source_cases_count, train_records_count, "
+            f"cleaned_records_count, duplicate_rate, leakage_rate, uncleaned_win_rate, "
+            f"cleaned_win_rate, win_rate_delta, best_beta, kl_divergence, "
+            f"ledger_entry_id, ledger_entry_hash, created_at "
+            f"FROM flywheel_runs WHERE tenant_id = {ph} ORDER BY created_at DESC LIMIT {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            return [
+                dict(r) if not self._is_postgres else self._row_to_dict(cur, r) for r in rows
+            ]
+
+    @staticmethod
+    def _row_to_dict(cur: Any, row: tuple[Any, ...]) -> dict[str, Any]:
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row, strict=False))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None

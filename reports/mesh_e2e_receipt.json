@@ -1,0 +1,74 @@
+{
+  "mode": "local_live_6service_mesh",
+  "timestamp_utc": "2026-12-09T21:28:48.440374+00:00",
+  "services_verified": [
+    "ai-platform-mesh",
+    "trustplane-firewall",
+    "inferlens-bench",
+    "vericite-rag",
+    "clinical-audit-workbench",
+    "dataforge-align"
+  ],
+  "rag_load": {
+    "requests": 8,
+    "grounded_with_citations": 8
+  },
+  "clinical_hitl": {
+    "cases_queued": 3,
+    "raw_phi_leaks": 0,
+    "merkle_vault_valid": true,
+    "merkle_root": "222fa1a14c780c67229f39bd56556bfb6b07d56d3b543c29bdd011529f5bc55d",
+    "signed_override_case_id": "case-b08aa88eebde"
+  },
+  "firewall_security": {
+    "attacks_sent": 4,
+    "attacks_blocked_at_hop1": 4,
+    "downstream_leakage": 0
+  },
+  "abstention": {
+    "unanswerable_queries": 2,
+    "calibrated_abstentions": 2
+  },
+  "chaos_failover": {
+    "primary_503_injected": true,
+    "requests_during_outage": 10,
+    "dropped_requests": 0,
+    "served_by_secondary": 10,
+    "inferlens_recorded_failovers": 2,
+    "primary_failed_calls": 2,
+    "secondary_served_calls": 10
+  },
+  "closed_loop_flywheel": {
+    "run_id": "fw-a061b7924319",
+    "source_cases_count": 1,
+    "train_records_count": 7,
+    "cleaned_records_count": 7,
+    "uncleaned_win_rate": 1.0,
+    "cleaned_win_rate": 1.0,
+    "win_rate_delta": 0.0,
+    "best_beta": 0.25,
+    "kl_divergence": 0.113282,
+    "ledger_entry_id": "exp_0001",
+    "ledger_entry_hash": "5be540959d1a26c9ce0891d8cf09a7d7218c335399c497ae4b036f9eb57f5524"
+  },
+  "latency_ms": {
+    "samples": 21,
+    "p50": 3325.33,
+    "p95": 4922.95,
+    "max": 4964.3
+  },
+  "prometheus_metrics_verified": [
+    "platform_mesh_requests_total",
+    "platform_mesh_hop_latency_seconds_bucket",
+    "platform_mesh_firewall_blocks_total",
+    "platform_mesh_failovers_total",
+    "platform_mesh_abstentions_total",
+    "platform_mesh_audit_events_total",
+    "platform_mesh_flywheel_runs_total"
+  ],
+  "tenant_isolation_verified": {
+    "tenant_alpha_traces": 24,
+    "tenant_clinical_traces": 3
+  },
+  "receipt_sha256": "efbbc7343bac263e4b44f0f2c71c879ec30bb7194373dd2462239f6378a945e8"
+}

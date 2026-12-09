@@ -1,0 +1,73 @@
+-- AI Platform Mesh multi-tenant trace & closed-loop flywheel schema.
+-- Compatible with both SQLite 3.35+ and PostgreSQL 16+.
+
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    tier TEXT NOT NULL DEFAULT 'standard',
+    rate_limit_rpm INTEGER NOT NULL DEFAULT 120,
+    api_key_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mesh_traces (
+    trace_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    total_latency_ms REAL NOT NULL,
+    firewall_decision TEXT,
+    inferlens_backend TEXT,
+    failover_triggered INTEGER NOT NULL DEFAULT 0,
+    rag_abstained INTEGER NOT NULL DEFAULT 0,
+    citation_count INTEGER NOT NULL DEFAULT 0,
+    clinical_case_id TEXT,
+    phi_redactions INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    summary_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mesh_traces_tenant_created
+    ON mesh_traces (tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS hop_spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    tenant_id TEXT NOT NULL,
+    hop_name TEXT NOT NULL,
+    service_url TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    latency_ms REAL NOT NULL,
+    started_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hop_spans_trace
+    ON hop_spans (trace_id);
+
+CREATE TABLE IF NOT EXISTS flywheel_runs (
+    run_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    source_cases_count INTEGER NOT NULL,
+    train_records_count INTEGER NOT NULL,
+    cleaned_records_count INTEGER NOT NULL,
+    duplicate_rate REAL NOT NULL,
+    leakage_rate REAL NOT NULL,
+    uncleaned_win_rate REAL NOT NULL,
+    cleaned_win_rate REAL NOT NULL,
+    win_rate_delta REAL NOT NULL,
+    best_beta REAL NOT NULL,
+    kl_divergence REAL NOT NULL,
+    ledger_entry_id TEXT,
+    ledger_entry_hash TEXT,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flywheel_runs_tenant_created
+    ON flywheel_runs (tenant_id, created_at);
