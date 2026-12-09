@@ -212,6 +212,39 @@ class MeshStore:
                 results.append(item)
             return results
 
+    def get_trace(self, tenant_id: str, trace_id: str) -> dict[str, Any] | None:
+        ph = self._placeholder()
+        trace_sql = (
+            f"SELECT trace_id, request_id, tenant_id, workflow, outcome, status_code, "
+            f"total_latency_ms, firewall_decision, inferlens_backend, failover_triggered, "
+            f"rag_abstained, citation_count, clinical_case_id, phi_redactions, created_at, summary_json "
+            f"FROM mesh_traces WHERE tenant_id = {ph} AND trace_id = {ph} LIMIT 1"
+        )
+        span_sql = (
+            f"SELECT span_id, trace_id, parent_span_id, hop_name, service_url, "
+            f"status_code, outcome, latency_ms, started_at, metadata_json "
+            f"FROM hop_spans WHERE trace_id = {ph} ORDER BY started_at ASC"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(trace_sql, (tenant_id, trace_id))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            item = dict(row) if not self._is_postgres else self._row_to_dict(cur, row)
+            item["failover_triggered"] = bool(item["failover_triggered"])
+            item["rag_abstained"] = bool(item["rag_abstained"])
+            item["summary"] = json.loads(item.pop("summary_json"))
+            cur.execute(span_sql, (item["trace_id"],))
+            span_rows = cur.fetchall()
+            spans = []
+            for srow in span_rows:
+                sd = dict(srow) if not self._is_postgres else self._row_to_dict(cur, srow)
+                sd["metadata"] = json.loads(sd.pop("metadata_json"))
+                spans.append(sd)
+            item["spans"] = spans
+            return item
+
     def record_flywheel_run(self, record: dict[str, Any]) -> None:
         now = datetime.now(UTC).isoformat()
         ph = self._placeholder()

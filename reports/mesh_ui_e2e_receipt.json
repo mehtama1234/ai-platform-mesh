@@ -1,0 +1,42 @@
+{
+  "mode": "live_6service_playwright_e2e",
+  "timestamp_utc": "2026-12-09T21:56:49.384957+00:00",
+  "static_integrity": {
+    "static_dir": "C:\\Users\\mehta\\.gemini\\antigravity\\scratch\\ai-platform-mesh\\static",
+    "files_scanned": 3,
+    "external_cdn_hits": 0,
+    "banned_cliche_hits": 0
+  },
+  "matrix": {
+    "combinations_checked": 16,
+    "horizontal_overflows": 0,
+    "console_errors": 0,
+    "page_errors": 0,
+    "external_requests": 0,
+    "bad_asset_responses": 0,
+    "wcag_aa_contrast": {
+      "research-light": {
+        "body_ratio": 15.52,
+        "heading_ratio": 16.91,
+        "muted_ratio": 7.43
+      },
+      "research-dark": {
+        "body_ratio": 16.86,
+        "heading_ratio": 15.58,
+        "muted_ratio": 7.91
+      }
+    }
+  },
+  "interactive_e2e": {
+    "grounded_rag_outcome": "GROUNDED",
+    "traceparent_verified": "00-d2c5502b99ddba5df83c8bbb3cead110-887fc542376b08cb-01",
+    "firewall_injection_blocked": true,
+    "chaos_burst_served": "10/10",
+    "chaos_burst_dropped": 0,
+    "chaos_burst_failovers": 10,
+    "hitl_merkle_vault_badge": "MERKLE VAULT: VALID",
+    "flywheel_cleaned_winrate": "100%",
+    "flywheel_ledger_entry": "exp_0001 \u00b7 e786948499ae12fa13ff9a867712d566b69d8982d309d4fe8cc848393d0bc1c8"
+  },
+  "receipt_sha256": "65f38f8e3a722e4b9a7974733f721c58384eb439e5b1a1d68d2185ff52441709"
+}

@@ -56,6 +56,7 @@ class MeshConfig:
     vericite_url: str = "http://127.0.0.1:8003"
     clinical_url: str = "http://127.0.0.1:8004"
     dataforge_url: str = "http://127.0.0.1:8005"
+    primary_upstream_url: str | None = None
 
     database_url: str = "sqlite:///platform_mesh.sqlite"
     jwt_secret: str = "platform-mesh-dev-jwt-secret-rotate-in-prod"
@@ -64,6 +65,7 @@ class MeshConfig:
     max_retries: int = 1
     retry_backoff_seconds: float = 0.05
     migrations_dir: str = str(Path(__file__).resolve().parents[2] / "migrations")
+    static_dir: str = str(Path(__file__).resolve().parents[2] / "static")
     tenants: dict[str, TenantPolicy] = field(default_factory=default_tenants)
 
     @classmethod
@@ -92,6 +94,9 @@ class MeshConfig:
             vericite_url=os.getenv("VERICITE_URL", "http://127.0.0.1:8003").rstrip("/"),
             clinical_url=os.getenv("CLINICAL_URL", "http://127.0.0.1:8004").rstrip("/"),
             dataforge_url=os.getenv("DATAFORGE_URL", "http://127.0.0.1:8005").rstrip("/"),
+            primary_upstream_url=(
+                os.getenv("PRIMARY_UPSTREAM_URL", "").rstrip("/") or None
+            ),
             database_url=os.getenv("DATABASE_URL", "sqlite:///platform_mesh.sqlite"),
             jwt_secret=os.getenv(
                 "PLATFORM_MESH_JWT_SECRET", "platform-mesh-dev-jwt-secret-rotate-in-prod"

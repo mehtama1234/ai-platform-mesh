@@ -15,3 +15,5 @@ build/
 .env
 exports/
 tmp/
+web/node_modules/
+web/dist/

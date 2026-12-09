@@ -50,6 +50,7 @@ class MetricsRegistry:
         self._hist_count: dict[str, dict[tuple[tuple[str, str], ...], int]] = defaultdict(
             lambda: defaultdict(int)
         )
+        self._hop_samples_ms: dict[str, list[float]] = defaultdict(list)
 
         self._help: dict[str, tuple[str, str]] = {
             "platform_mesh_requests_total": (
@@ -102,6 +103,10 @@ class MetricsRegistry:
             counts[-1] += 1  # +Inf
             self._hist_sum[name][key] += val
             self._hist_count[name][key] += 1
+            samples = self._hop_samples_ms[hop]
+            samples.append(val * 1000.0)
+            if len(samples) > 1000:
+                del samples[:-1000]
 
     def record_request(
         self,
@@ -166,9 +171,18 @@ class MetricsRegistry:
                 cur = hop_stats.setdefault(hop, {"count": 0.0, "sum_ms": 0.0})
                 cur["count"] += count
                 cur["sum_ms"] += self._hist_sum[hist_name][key] * 1000.0
-            for _hop, st in hop_stats.items():
+            for hop, st in hop_stats.items():
                 st["avg_ms"] = round(st["sum_ms"] / st["count"], 2) if st["count"] else 0.0
                 st["sum_ms"] = round(st["sum_ms"], 2)
+                samples = sorted(self._hop_samples_ms.get(hop, []))
+                if samples:
+                    p50_idx = min(len(samples) - 1, int(round(0.50 * (len(samples) - 1))))
+                    p95_idx = min(len(samples) - 1, int(round(0.95 * (len(samples) - 1))))
+                    st["p50_ms"] = round(samples[p50_idx], 2)
+                    st["p95_ms"] = round(samples[p95_idx], 2)
+                else:
+                    st["p50_ms"] = 0.0
+                    st["p95_ms"] = 0.0
 
             return {
                 "requests_total": int(_sum_counter("platform_mesh_requests_total")),

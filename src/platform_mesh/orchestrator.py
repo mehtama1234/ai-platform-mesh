@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,7 +15,7 @@ from platform_mesh.auth import AuthContext
 from platform_mesh.config import MeshConfig
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.storage import MeshStore
-from platform_mesh.tracing import StructuredJsonLogger, TraceContext
+from platform_mesh.tracing import StructuredJsonLogger, TraceContext, parse_or_create_trace
 
 _MOCK_PREFIX = "Received sanitized prompt: "
 
@@ -129,6 +130,18 @@ class MeshOrchestrator:
         self._client: httpx.AsyncClient | None = client
         self._known_inferlens_failovers = 0
         self._failover_lock = asyncio.Lock()
+        self.chaos_state: dict[str, Any] = {
+            "fault_primary_503": False,
+            "primary_upstream_url": config.primary_upstream_url,
+            "last_updated": None,
+            "last_burst": None,
+        }
+        self.runtime_policy: dict[str, Any] = {
+            "rag_top_k": 5,
+            "abstain_on_low_support": True,
+            "firewall_mode": "enforce",
+            "clinical_escalate_red_flags": True,
+        }
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -212,7 +225,7 @@ class MeshOrchestrator:
             "services": services,
         }
 
-    async def execute_pipeline(
+    async def execute_pipeline_stream(
         self,
         *,
         auth: AuthContext,
@@ -220,19 +233,32 @@ class MeshOrchestrator:
         prompt: str,
         workflow: str = "rag",
         model: str = "gpt-4o-mini",
-        top_k: int = 5,
+        top_k: int | None = None,
         vitals: dict[str, Any] | None = None,
         inferlens_tier: str | None = None,
         inferlens_priority: str | None = None,
-    ) -> dict[str, Any]:
-        """Run the live multi-hop HTTP pipeline across Hop 1 -> Hop 2 -> Hop 3 -> Hop 4."""
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Run the live multi-hop HTTP pipeline and yield real-time SSE events per hop."""
         t_total = time.perf_counter()
         spans: list[dict[str, Any]] = []
         hops_executed: list[str] = []
+        effective_top_k = top_k if top_k is not None else int(self.runtime_policy["rag_top_k"])
+
+        yield (
+            "trace_started",
+            {
+                "trace_id": trace.trace_id,
+                "request_id": trace.request_id,
+                "traceparent": trace.traceparent,
+                "tenant_id": auth.tenant_id,
+                "mode": workflow,
+            },
+        )
 
         # ------------------------------------------------------------------
         # HOP 1: TrustPlane Firewall (prompt injection screening & PII DLP)
         # ------------------------------------------------------------------
+        yield ("hop_started", {"hop": 1, "service": "trustplane-firewall"})
         hop1_span = trace.child_span()
         hop1_started = datetime.now(UTC).isoformat()
         hop1_url = f"{self.config.trustplane_url}/v1/chat/completions"
@@ -282,7 +308,26 @@ class MeshOrchestrator:
             span_id=hop1_span.span_id,
             tenant_id=auth.tenant_id,
             hop="trustplane-firewall",
-            extra={"status_code": fw_resp.status_code, "decision": fw_decision, "latency_ms": round(hop1_ms, 2)},
+            extra={
+                "status_code": fw_resp.status_code,
+                "decision": fw_decision,
+                "latency_ms": round(hop1_ms, 2),
+            },
+        )
+        yield (
+            "hop_completed",
+            {
+                "hop": 1,
+                "service": "trustplane-firewall",
+                "status": fw_resp.status_code,
+                "latency_ms": round(hop1_ms, 3),
+                "summary": f"decision={fw_decision}, pii_redacted={fw_pii_count}, risk={fw_risk:.2f}",
+                "payload": {
+                    "decision": fw_decision,
+                    "risk_score": fw_risk,
+                    "pii_redacted": fw_pii_count,
+                },
+            },
         )
 
         # Short-circuit immediately on firewall block (never touch downstream hops)
@@ -299,6 +344,22 @@ class MeshOrchestrator:
                 outcome="BLOCKED_BY_FIREWALL",
                 status_code=403,
             )
+            firewall_payload = {
+                "decision": "block",
+                "risk_score": tp_meta.get("risk_score", fw_risk),
+                "categories": categories,
+                "matched_rules": tp_meta.get("matched_rules", []),
+                "pii_redacted": fw_pii_count,
+            }
+            yield (
+                "firewall_blocked",
+                {
+                    "hop": 1,
+                    "service": "trustplane-firewall",
+                    "outcome": "BLOCKED_BY_FIREWALL",
+                    **firewall_payload,
+                },
+            )
             result = {
                 "trace_id": trace.trace_id,
                 "request_id": trace.request_id,
@@ -309,13 +370,7 @@ class MeshOrchestrator:
                 "status_code": 403,
                 "hops_executed": hops_executed,
                 "total_latency_ms": round(total_ms, 3),
-                "firewall": {
-                    "decision": "block",
-                    "risk_score": tp_meta.get("risk_score", fw_risk),
-                    "categories": categories,
-                    "matched_rules": tp_meta.get("matched_rules", []),
-                    "pii_redacted": fw_pii_count,
-                },
+                "firewall": firewall_payload,
                 "inference": None,
                 "rag": None,
                 "clinical": None,
@@ -339,13 +394,15 @@ class MeshOrchestrator:
                 summary=result,
                 spans=spans,
             )
-            return result
+            yield ("done", result)
+            return
 
         sanitized_prompt = _extract_sanitized_prompt(fw_body, prompt)
 
         # ------------------------------------------------------------------
         # HOP 2: InferLens Bench (EWMA latency-aware gateway + auto failover)
         # ------------------------------------------------------------------
+        yield ("hop_started", {"hop": 2, "service": "inferlens-bench"})
         hop2_span = trace.child_span()
         hop2_started = datetime.now(UTC).isoformat()
         hop2_url = f"{self.config.inferlens_url}/v1/chat/completions"
@@ -354,6 +411,10 @@ class MeshOrchestrator:
             hop2_headers["X-InferLens-Tier"] = inferlens_tier
         if inferlens_priority:
             hop2_headers["X-InferLens-Priority"] = inferlens_priority
+        if self.chaos_state.get("fault_primary_503") and not self.chaos_state.get(
+            "primary_upstream_url"
+        ):
+            hop2_headers["X-InferLens-Fault-Primary"] = "true"
 
         t0 = time.perf_counter()
         inf_resp = await self._request_with_retry(
@@ -425,6 +486,31 @@ class MeshOrchestrator:
                 "latency_ms": round(hop2_ms, 2),
             },
         )
+        yield (
+            "hop_completed",
+            {
+                "hop": 2,
+                "service": "inferlens-bench",
+                "status": inf_resp.status_code,
+                "latency_ms": round(hop2_ms, 3),
+                "summary": f"backend={inf_backend}, failover={failover_triggered}",
+                "payload": {
+                    "backend": inf_backend,
+                    "status_code": inf_resp.status_code,
+                    "failover_triggered": failover_triggered,
+                },
+            },
+        )
+        if failover_triggered:
+            yield (
+                "failover_triggered",
+                {
+                    "hop": 2,
+                    "service": "inferlens-bench",
+                    "backend": inf_backend,
+                    "latency_ms": round(hop2_ms, 3),
+                },
+            )
 
         # ------------------------------------------------------------------
         # HOP 3: VeriCite RAG (hybrid retrieval + span citation verification)
@@ -434,6 +520,7 @@ class MeshOrchestrator:
         citation_count = 0
 
         if workflow in ("rag", "clinical"):
+            yield ("hop_started", {"hop": 3, "service": "vericite-rag"})
             hop3_span = trace.child_span()
             hop3_started = datetime.now(UTC).isoformat()
             hop3_url = f"{self.config.vericite_url}/v1/query"
@@ -442,7 +529,7 @@ class MeshOrchestrator:
                 "POST",
                 hop3_url,
                 headers=hop3_span.propagation_headers(auth.tenant_id),
-                json_body={"query": sanitized_prompt, "top_k": top_k},
+                json_body={"query": sanitized_prompt, "top_k": effective_top_k},
             )
             hop3_ms = (time.perf_counter() - t0) * 1000.0
             self.metrics.observe_latency("vericite-rag", auth.tenant_id, hop3_ms / 1000.0)
@@ -494,6 +581,43 @@ class MeshOrchestrator:
                     "latency_ms": round(hop3_ms, 2),
                 },
             )
+            yield (
+                "hop_completed",
+                {
+                    "hop": 3,
+                    "service": "vericite-rag",
+                    "status": rag_resp.status_code,
+                    "latency_ms": round(hop3_ms, 3),
+                    "summary": (
+                        f"abstained ({rag_body.get('abstention_reason') or 'low_support'})"
+                        if rag_abstained
+                        else f"grounded, citations={citation_count}, conf={float(rag_body.get('confidence', 0.0)):.2f}"
+                    ),
+                    "payload": rag_result,
+                },
+            )
+            if rag_abstained:
+                yield (
+                    "abstention_triggered",
+                    {
+                        "hop": 3,
+                        "service": "vericite-rag",
+                        "reason": rag_body.get("abstention_reason") or "low_retrieval_support",
+                        "confidence": rag_body.get("confidence", 0.0),
+                    },
+                )
+            else:
+                yield (
+                    "citation_verified",
+                    {
+                        "hop": 3,
+                        "service": "vericite-rag",
+                        "citation_count": citation_count,
+                        "citation_precision": rag_body.get("citation_precision", 0.0),
+                        "confidence": rag_body.get("confidence", 0.0),
+                        "claims": claims,
+                    },
+                )
 
         # ------------------------------------------------------------------
         # HOP 4: Clinical Audit Workbench (HIPAA PHI + calibrated triage + HITL)
@@ -503,6 +627,7 @@ class MeshOrchestrator:
         total_phi_redactions = fw_pii_count
 
         if workflow == "clinical":
+            yield ("hop_started", {"hop": 4, "service": "clinical-audit-workbench"})
             hop4_span = trace.child_span()
             hop4_started = datetime.now(UTC).isoformat()
             hop4_url = f"{self.config.clinical_url}/v1/triage"
@@ -578,6 +703,29 @@ class MeshOrchestrator:
                     "latency_ms": round(hop4_ms, 2),
                 },
             )
+            yield (
+                "hop_completed",
+                {
+                    "hop": 4,
+                    "service": "clinical-audit-workbench",
+                    "status": clin_resp.status_code,
+                    "latency_ms": round(hop4_ms, 3),
+                    "summary": f"case={clinical_case_id}, acuity={triage_obj.get('acuity')}, phi_redacted={total_phi_redactions}",
+                    "payload": clinical_result,
+                },
+            )
+            yield (
+                "audit_sealed",
+                {
+                    "hop": 4,
+                    "service": "clinical-audit-workbench",
+                    "case_id": clinical_case_id,
+                    "phi_redactions": clin_phi,
+                    "total_mesh_phi_redactions": total_phi_redactions,
+                    "acuity": triage_obj.get("acuity"),
+                    "abstained": clin_abstained,
+                },
+            )
 
         # Determine final outcome
         if inf_resp.status_code >= 500:
@@ -649,9 +797,40 @@ class MeshOrchestrator:
             summary=result,
             spans=spans,
         )
-        return result
+        yield ("done", result)
 
-    async def run_flywheel(
+    async def execute_pipeline(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        prompt: str,
+        workflow: str = "rag",
+        model: str = "gpt-4o-mini",
+        top_k: int | None = None,
+        vitals: dict[str, Any] | None = None,
+        inferlens_tier: str | None = None,
+        inferlens_priority: str | None = None,
+    ) -> dict[str, Any]:
+        """Run the live multi-hop HTTP pipeline across Hop 1 -> Hop 2 -> Hop 3 -> Hop 4."""
+        final_result: dict[str, Any] | None = None
+        async for event_name, payload in self.execute_pipeline_stream(
+            auth=auth,
+            trace=trace,
+            prompt=prompt,
+            workflow=workflow,
+            model=model,
+            top_k=top_k,
+            vitals=vitals,
+            inferlens_tier=inferlens_tier,
+            inferlens_priority=inferlens_priority,
+        ):
+            if event_name == "done":
+                final_result = payload
+        assert final_result is not None
+        return final_result
+
+    async def run_flywheel_stream(
         self,
         *,
         auth: AuthContext,
@@ -661,12 +840,25 @@ class MeshOrchestrator:
         epochs: int = 60,
         beta_sweep: list[float] | None = None,
         ledger_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Hop 5 closed-loop flywheel: collect clinician overrides -> DataForge Align audit + DPO smoke."""
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Hop 5 closed-loop flywheel with real-time SSE progress events."""
         t_total = time.perf_counter()
         run_id = f"fw-{secrets.token_hex(6)}"
+        resolved_betas = beta_sweep or [0.05, 0.1, 0.25]
         collected_pairs: list[dict[str, Any]] = []
         source_cases_count = 0
+
+        yield (
+            "flywheel_started",
+            {
+                "run_id": run_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "tenant_id": auth.tenant_id,
+                "epochs": epochs,
+                "beta_sweep": resolved_betas,
+            },
+        )
 
         if include_clinical_overrides:
             q_span = trace.child_span()
@@ -729,6 +921,17 @@ class MeshOrchestrator:
         train_records = list(_BASELINE_TRAIN_PAIRS) + collected_pairs
         holdout_records = list(_BASELINE_HOLDOUT_PAIRS)
 
+        yield (
+            "overrides_collected",
+            {
+                "run_id": run_id,
+                "source_cases_count": source_cases_count,
+                "submitted_feedback_count": len(feedback_pairs or []),
+                "train_records_count": len(train_records),
+                "holdout_records_count": len(holdout_records),
+            },
+        )
+
         # Call DataForge Align /v1/audit/dataset
         audit_span = trace.child_span()
         t0 = time.perf_counter()
@@ -742,13 +945,32 @@ class MeshOrchestrator:
         self.metrics.observe_latency("dataforge-align-audit", auth.tenant_id, audit_ms / 1000.0)
         audit_body = audit_resp.json()
 
+        dedup_info = audit_body.get("dedup") or {}
+        leak_info = audit_body.get("leakage") or {}
+        cleaned_count = int(audit_body.get("cleaned_count", len(train_records)))
+        duplicate_rate = float(dedup_info.get("duplicate_rate", 0.0))
+        leakage_rate = float(leak_info.get("leakage_rate", 0.0))
+
+        yield (
+            "hygiene_audited",
+            {
+                "run_id": run_id,
+                "raw_count": len(train_records),
+                "cleaned_records_count": cleaned_count,
+                "duplicate_rate": duplicate_rate,
+                "leakage_rate": leakage_rate,
+                "quarantined_count": max(0, len(train_records) - cleaned_count),
+                "audit_latency_ms": round(audit_ms, 2),
+            },
+        )
+
         # Call DataForge Align /v1/train/smoke
         train_span = trace.child_span()
         train_payload: dict[str, Any] = {
             "train_records": train_records,
             "holdout_records": holdout_records,
             "epochs": epochs,
-            "beta_sweep": beta_sweep or [0.05, 0.1, 0.25],
+            "beta_sweep": resolved_betas,
             "record_to_ledger": True,
         }
         if ledger_path:
@@ -767,8 +989,6 @@ class MeshOrchestrator:
 
         training = train_body.get("training") or {}
         ledger_entry = train_body.get("ledger_entry") or {}
-        dedup_info = audit_body.get("dedup") or {}
-        leak_info = audit_body.get("leakage") or {}
 
         record = {
             "run_id": run_id,
@@ -778,9 +998,9 @@ class MeshOrchestrator:
             "source_cases_count": source_cases_count,
             "submitted_feedback_count": len(feedback_pairs or []),
             "train_records_count": len(train_records),
-            "cleaned_records_count": int(audit_body.get("cleaned_count", len(train_records))),
-            "duplicate_rate": float(dedup_info.get("duplicate_rate", 0.0)),
-            "leakage_rate": float(leak_info.get("leakage_rate", 0.0)),
+            "cleaned_records_count": cleaned_count,
+            "duplicate_rate": duplicate_rate,
+            "leakage_rate": leakage_rate,
             "uncleaned_win_rate": float(training.get("uncleaned_best_win_rate", 0.0)),
             "cleaned_win_rate": float(training.get("cleaned_best_win_rate", 0.0)),
             "win_rate_delta": float(training.get("win_rate_delta", 0.0)),
@@ -791,6 +1011,21 @@ class MeshOrchestrator:
             "ledger_entry_hash": ledger_entry.get("entry_hash"),
             "total_latency_ms": round((time.perf_counter() - t_total) * 1000.0, 3),
         }
+
+        yield (
+            "dpo_training_completed",
+            {
+                "run_id": run_id,
+                "uncleaned_win_rate": record["uncleaned_win_rate"],
+                "cleaned_win_rate": record["cleaned_win_rate"],
+                "win_rate_delta": record["win_rate_delta"],
+                "best_beta": record["best_beta"],
+                "kl_divergence": record["kl_divergence"],
+                "ledger_entry_id": record["ledger_entry_id"],
+                "ledger_entry_hash": record["ledger_entry_hash"],
+                "train_latency_ms": round(train_ms, 2),
+            },
+        )
 
         self.store.record_flywheel_run(record)
         self.metrics.record_flywheel_run(auth.tenant_id, "completed")
@@ -813,4 +1048,278 @@ class MeshOrchestrator:
                 "ledger_entry_hash": record["ledger_entry_hash"],
             },
         )
-        return record
+        yield ("done", record)
+
+    async def run_flywheel(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        feedback_pairs: list[dict[str, Any]] | None = None,
+        include_clinical_overrides: bool = True,
+        epochs: int = 60,
+        beta_sweep: list[float] | None = None,
+        ledger_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Hop 5 closed-loop flywheel: collect clinician overrides -> DataForge Align audit + DPO smoke."""
+        final_record: dict[str, Any] | None = None
+        async for event_name, payload in self.run_flywheel_stream(
+            auth=auth,
+            trace=trace,
+            feedback_pairs=feedback_pairs,
+            include_clinical_overrides=include_clinical_overrides,
+            epochs=epochs,
+            beta_sweep=beta_sweep,
+            ledger_path=ledger_path,
+        ):
+            if event_name == "done":
+                final_record = payload
+        assert final_record is not None
+        return final_record
+
+    # ------------------------------------------------------------------
+    # Live Chaos & Policy Controls
+    # ------------------------------------------------------------------
+    async def set_chaos_upstream(
+        self,
+        *,
+        fault_primary_503: bool,
+        primary_upstream_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Toggle live HTTP 503 fault injection on primary upstream."""
+        target_url = (
+            (primary_upstream_url.rstrip("/") if primary_upstream_url else None)
+            or self.chaos_state.get("primary_upstream_url")
+            or self.config.primary_upstream_url
+        )
+        self.chaos_state["fault_primary_503"] = bool(fault_primary_503)
+        self.chaos_state["primary_upstream_url"] = target_url
+        self.chaos_state["last_updated"] = datetime.now(UTC).isoformat()
+
+        upstream_applied = False
+        upstream_detail: dict[str, Any] | None = None
+        if target_url:
+            try:
+                resp = await self._get_client().post(
+                    f"{target_url}/_chaos/fail503",
+                    params={"enabled": "true" if fault_primary_503 else "false"},
+                    timeout=3.0,
+                )
+                upstream_applied = resp.status_code == 200
+                upstream_detail = resp.json() if resp.status_code == 200 else {"status_code": resp.status_code}
+            except Exception as exc:
+                upstream_detail = {"error": str(exc)}
+
+        return {
+            **self.chaos_state,
+            "upstream_applied": upstream_applied,
+            "upstream_detail": upstream_detail,
+        }
+
+    async def get_chaos_state(self) -> dict[str, Any]:
+        """Return live chaos state plus InferLens backend/failover telemetry."""
+        inferlens_metrics: dict[str, Any] = {}
+        inferlens_backends: list[dict[str, Any]] = []
+        client = self._get_client()
+        try:
+            m_resp = await client.get(f"{self.config.inferlens_url}/v1/metrics", timeout=2.0)
+            if m_resp.status_code == 200:
+                inferlens_metrics = m_resp.json()
+        except Exception:
+            pass
+        try:
+            b_resp = await client.get(f"{self.config.inferlens_url}/v1/backends", timeout=2.0)
+            if b_resp.status_code == 200:
+                data = b_resp.json()
+                inferlens_backends = data.get("backends", data) if isinstance(data, dict) else data
+        except Exception:
+            pass
+        return {
+            **self.chaos_state,
+            "inferlens_metrics": inferlens_metrics,
+            "inferlens_backends": inferlens_backends,
+        }
+
+    async def run_chaos_burst(
+        self,
+        *,
+        auth: AuthContext,
+        count: int = 10,
+        workflow: str = "chat",
+        prompt: str = "Explain SQLite FTS5 bm25() ranking during chaos failover validation.",
+    ) -> dict[str, Any]:
+        """Execute N concurrent requests against the live mesh and summarize failover SLOs."""
+        n = max(1, min(int(count), 50))
+        t_start = time.perf_counter()
+
+        async def _one(idx: int) -> dict[str, Any]:
+            tr = parse_or_create_trace(request_id=f"chaos-burst-{secrets.token_hex(4)}-{idx}")
+            return await self.execute_pipeline(
+                auth=auth,
+                trace=tr,
+                prompt=f"{prompt} [burst #{idx + 1}]",
+                workflow=workflow,
+            )
+
+        results = await asyncio.gather(*[_one(i) for i in range(n)])
+        total_wall_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+
+        served = sum(1 for r in results if r["status_code"] == 200)
+        dropped = n - served
+        failover_count = sum(
+            1
+            for r in results
+            if (r.get("inference") or {}).get("failover_triggered")
+            or "secondary" in str((r.get("inference") or {}).get("backend", "")).lower()
+            or "fallback" in str((r.get("inference") or {}).get("backend", "")).lower()
+        )
+        backend_dist: dict[str, int] = {}
+        latencies: list[float] = []
+        for r in results:
+            latencies.append(float(r.get("total_latency_ms", 0.0)))
+            b = (r.get("inference") or {}).get("backend") or "none"
+            backend_dist[b] = backend_dist.get(b, 0) + 1
+
+        ordered = sorted(latencies)
+        p50 = round(ordered[min(len(ordered) - 1, int(round(0.50 * (len(ordered) - 1))))], 2) if ordered else 0.0
+        p95 = round(ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))], 2) if ordered else 0.0
+        max_ms = round(max(ordered), 2) if ordered else 0.0
+
+        summary = {
+            "requested": n,
+            "served": served,
+            "dropped": dropped,
+            "failover_count": failover_count,
+            "backend_distribution": backend_dist,
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "max_ms": max_ms,
+            "wall_ms": total_wall_ms,
+            "fault_primary_503": bool(self.chaos_state.get("fault_primary_503", False)),
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+        }
+        self.chaos_state["last_burst"] = summary
+        return summary
+
+    def get_policy(self) -> dict[str, Any]:
+        return dict(self.runtime_policy)
+
+    def update_policy(self, updates: dict[str, Any]) -> dict[str, Any]:
+        for key in (
+            "rag_top_k",
+            "abstain_on_low_support",
+            "firewall_mode",
+            "clinical_escalate_red_flags",
+        ):
+            if key in updates and updates[key] is not None:
+                self.runtime_policy[key] = updates[key]
+        return dict(self.runtime_policy)
+
+    # ------------------------------------------------------------------
+    # Clinician HITL & 21 CFR Part 11 Audit Vault Proxies
+    # ------------------------------------------------------------------
+    async def get_hitl_queue(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        status: str | None = None,
+        acuity: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if status:
+            params["status"] = status
+        if acuity:
+            params["acuity"] = acuity
+        url = f"{self.config.clinical_url}/v1/queue"
+        if params:
+            query_str = "&".join(f"{k}={v}" for k, v in params.items())
+            url = f"{url}?{query_str}"
+        resp = await self._request_with_retry(
+            "GET",
+            url,
+            headers=trace.propagation_headers(auth.tenant_id),
+        )
+        return resp.json()
+
+    async def sign_hitl_case(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        case_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        url = f"{self.config.clinical_url}/v1/queue/{case_id}/sign"
+        resp = await self._request_with_retry(
+            "POST",
+            url,
+            headers=trace.propagation_headers(auth.tenant_id),
+            json_body=payload,
+        )
+        body = resp.json()
+        if resp.status_code == 200:
+            decision = str(payload.get("decision", "SIGNED")).lower()
+            self.metrics.record_audit_event(auth.tenant_id, f"hitl_sign_{decision}")
+            sig = body.get("signature") or {}
+            digest = (
+                sig.get("signature_hash")
+                or sig.get("signature_digest")
+                or sig.get("digest")
+                or sig.get("hmac_sha256")
+            )
+            body = {**body, "signature_digest": digest}
+        return resp.status_code, body
+
+    async def verify_hitl_vault(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+    ) -> dict[str, Any]:
+        resp = await self._request_with_retry(
+            "GET",
+            f"{self.config.clinical_url}/v1/audit/verify",
+            headers=trace.propagation_headers(auth.tenant_id),
+        )
+        return resp.json()
+
+    async def export_hitl_bundle(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        filename: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body_in: dict[str, Any] = {}
+        if filename:
+            body_in["filename"] = filename
+        resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.clinical_url}/v1/audit/export",
+            headers=trace.propagation_headers(auth.tenant_id),
+            json_body=body_in,
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("filename"):
+            self.metrics.record_audit_event(auth.tenant_id, "cfr11_export")
+            data = {
+                **data,
+                "download_url": f"/v1/mesh/hitl/export/{data['filename']}",
+            }
+        return resp.status_code, data
+
+    async def download_hitl_bundle(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        filename: str,
+    ) -> tuple[int, bytes]:
+        safe_name = filename.replace("/", "").replace("\\", "")
+        resp = await self._request_with_retry(
+            "GET",
+            f"{self.config.clinical_url}/v1/audit/export/{safe_name}",
+            headers=trace.propagation_headers(auth.tenant_id),
+        )
+        return resp.status_code, resp.content

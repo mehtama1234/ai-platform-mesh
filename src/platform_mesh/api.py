@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, Header, Query
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 
 from platform_mesh import __version__
@@ -29,7 +39,7 @@ class ExecuteRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     workflow: Literal["rag", "clinical", "chat"] = "rag"
     model: str = "gpt-4o-mini"
-    top_k: int = Field(default=5, ge=1, le=20)
+    top_k: int | None = Field(default=None, ge=1, le=20)
     vitals: dict[str, Any] | None = None
     inferlens_tier: str | None = None
     inferlens_priority: str | None = None
@@ -41,6 +51,43 @@ class FlywheelRequest(BaseModel):
     epochs: int = Field(default=60, ge=10, le=300)
     beta_sweep: list[float] = Field(default_factory=lambda: [0.05, 0.1, 0.25])
     ledger_path: str | None = None
+
+
+class ChaosUpstreamRequest(BaseModel):
+    fault_primary_503: bool
+    burst_count: int | None = Field(default=None, ge=1, le=50)
+    primary_upstream_url: str | None = None
+
+
+class ChaosBurstRequest(BaseModel):
+    count: int = Field(default=10, ge=1, le=50)
+    workflow: Literal["rag", "clinical", "chat"] = "chat"
+    prompt: str = "Explain SQLite FTS5 bm25() ranking during chaos failover validation."
+
+
+class PolicyUpdateRequest(BaseModel):
+    rag_top_k: int | None = Field(default=None, ge=1, le=20)
+    abstain_on_low_support: bool | None = None
+    firewall_mode: Literal["enforce", "audit"] | None = None
+    clinical_escalate_red_flags: bool | None = None
+
+
+class HitlSignRequest(BaseModel):
+    decision: Literal["APPROVED", "OVERRIDDEN", "ESCALATED"]
+    signer_name: str = Field(..., min_length=2)
+    signer_role: str = Field(..., min_length=2)
+    rationale: str = Field(..., min_length=10)
+    signer_id: str = Field(default="MD-4410", min_length=2)
+    clinician_disposition: str | None = None
+    signature_meaning: str | None = None
+
+
+class HitlExportRequest(BaseModel):
+    filename: str | None = None
+
+
+def _sse_frame(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
 SIGNAL_DESK_HTML = """<!DOCTYPE html>
@@ -337,9 +384,22 @@ def create_app(
     app.state.auth = authenticator
     app.state.orchestrator = orchestrator
 
+    static_root = Path(cfg.static_dir).resolve()
+
     @app.get("/", response_class=HTMLResponse)
-    async def console_ui() -> HTMLResponse:
+    async def console_ui() -> Response:
+        index_html = static_root / "index.html"
+        if index_html.is_file():
+            return FileResponse(path=index_html, media_type="text/html; charset=utf-8")
         return HTMLResponse(content=SIGNAL_DESK_HTML)
+
+    @app.get("/assets/{asset_path:path}")
+    async def serve_static_asset(asset_path: str) -> FileResponse:
+        assets_dir = (static_root / "assets").resolve()
+        target = (assets_dir / asset_path).resolve()
+        if not str(target).startswith(str(assets_dir)) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Static asset not found.")
+        return FileResponse(path=target)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -407,6 +467,232 @@ def create_app(
             },
         )
 
+    @app.post("/v1/mesh/execute/stream")
+    async def execute_mesh_stream(
+        req: ExecuteRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow=req.workflow,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+
+        async def _event_gen() -> AsyncIterator[str]:
+            async for event_name, payload in orchestrator.execute_pipeline_stream(
+                auth=auth_ctx,
+                trace=trace,
+                prompt=req.prompt,
+                workflow=req.workflow,
+                model=req.model,
+                top_k=req.top_k,
+                vitals=req.vitals,
+                inferlens_tier=req.inferlens_tier,
+                inferlens_priority=req.inferlens_priority,
+            ):
+                yield _sse_frame(event_name, payload)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/chaos/upstream")
+    async def chaos_upstream(
+        req: ChaosUpstreamRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        state = await orchestrator.set_chaos_upstream(
+            fault_primary_503=req.fault_primary_503,
+            primary_upstream_url=req.primary_upstream_url,
+        )
+        if req.burst_count:
+            burst = await orchestrator.run_chaos_burst(
+                auth=auth_ctx,
+                count=req.burst_count,
+            )
+            state = {**state, "burst": burst}
+        return state
+
+    @app.get("/v1/mesh/chaos/state")
+    async def chaos_state(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        return await orchestrator.get_chaos_state()
+
+    @app.post("/v1/mesh/chaos/burst")
+    async def chaos_burst(
+        req: ChaosBurstRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow=req.workflow,
+            enforce_rate_limit=False,
+        )
+        return await orchestrator.run_chaos_burst(
+            auth=auth_ctx,
+            count=req.count,
+            workflow=req.workflow,
+            prompt=req.prompt,
+        )
+
+    @app.get("/v1/mesh/policy")
+    async def get_policy(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        return orchestrator.get_policy()
+
+    @app.post("/v1/mesh/policy")
+    async def update_policy(
+        req: PolicyUpdateRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        return orchestrator.update_policy(req.model_dump(exclude_none=True))
+
+    @app.get("/v1/mesh/hitl/queue")
+    async def hitl_queue(
+        status: str | None = Query(default=None),
+        acuity: str | None = Query(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        return await orchestrator.get_hitl_queue(
+            auth=auth_ctx,
+            trace=trace,
+            status=status,
+            acuity=acuity,
+        )
+
+    @app.post("/v1/mesh/hitl/{case_id}/sign")
+    async def hitl_sign(
+        case_id: str,
+        req: HitlSignRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        status_code, body = await orchestrator.sign_hitl_case(
+            auth=auth_ctx,
+            trace=trace,
+            case_id=case_id,
+            payload=req.model_dump(exclude_none=True),
+        )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/v1/mesh/hitl/verify")
+    async def hitl_verify(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        return await orchestrator.verify_hitl_vault(auth=auth_ctx, trace=trace)
+
+    @app.post("/v1/mesh/hitl/export")
+    async def hitl_export(
+        req: HitlExportRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        status_code, body = await orchestrator.export_hitl_bundle(
+            auth=auth_ctx,
+            trace=trace,
+            filename=req.filename if req else None,
+        )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/v1/mesh/hitl/export/{filename}")
+    async def hitl_export_download(
+        filename: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        api_key: str | None = Query(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> Response:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key or api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        status_code, content = await orchestrator.download_hitl_bundle(
+            auth=auth_ctx,
+            trace=trace,
+            filename=filename,
+        )
+        if status_code != 200:
+            raise HTTPException(status_code=status_code, detail="Inspection bundle not found.")
+        safe_name = Path(filename).name
+        return Response(
+            content=content,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+
     @app.post("/v1/mesh/flywheel")
     async def trigger_flywheel(
         req: FlywheelRequest,
@@ -441,6 +727,73 @@ def create_app(
             },
         )
 
+    @app.post("/v1/mesh/flywheel/stream")
+    async def trigger_flywheel_stream(
+        req: FlywheelRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="flywheel",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+
+        async def _fw_gen() -> AsyncIterator[str]:
+            async for event_name, payload in orchestrator.run_flywheel_stream(
+                auth=auth_ctx,
+                trace=trace,
+                feedback_pairs=req.feedback_pairs,
+                include_clinical_overrides=req.include_clinical_overrides,
+                epochs=req.epochs,
+                beta_sweep=req.beta_sweep,
+                ledger_path=req.ledger_path,
+            ):
+                yield _sse_frame(event_name, payload)
+
+        return StreamingResponse(
+            _fw_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/metrics/summary")
+    async def metrics_summary(
+        limit: int = Query(default=10, ge=1, le=50),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        recent_traces: list[dict[str, Any]] = []
+        tenant_id: str | None = None
+        if x_api_key or authorization:
+            auth_ctx, _ = authenticator.authenticate(
+                x_api_key=x_api_key,
+                authorization=authorization,
+                enforce_rate_limit=False,
+            )
+            tenant_id = auth_ctx.tenant_id
+            recent_traces = store.list_traces(auth_ctx.tenant_id, limit=limit)
+        return {
+            "tenant_id": tenant_id,
+            "metrics": metrics.snapshot_summary(),
+            "policy": orchestrator.get_policy(),
+            "chaos": {
+                "fault_primary_503": orchestrator.chaos_state.get("fault_primary_503", False),
+                "last_burst": orchestrator.chaos_state.get("last_burst"),
+            },
+            "recent_traces": recent_traces,
+        }
+
     @app.get("/v1/mesh/traces")
     async def list_traces(
         limit: int = Query(default=25, ge=1, le=200),
@@ -457,6 +810,22 @@ def create_app(
             "traces": store.list_traces(auth_ctx.tenant_id, limit=limit),
             "flywheel_runs": store.list_flywheel_runs(auth_ctx.tenant_id, limit=10),
         }
+
+    @app.get("/v1/mesh/traces/{trace_id}")
+    async def get_trace_detail(
+        trace_id: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace_obj = store.get_trace(auth_ctx.tenant_id, trace_id)
+        if trace_obj is None:
+            raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
+        return trace_obj
 
     @app.get("/metrics")
     async def prometheus_metrics() -> PlainTextResponse:

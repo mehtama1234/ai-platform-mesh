@@ -1,0 +1,233 @@
+export interface TenantOption {
+  id: string;
+  label: string;
+  apiKey: string;
+  tier: string;
+}
+
+export const TENANTS: TenantOption[] = [
+  {
+    id: 'tenant-alpha',
+    label: 'Alpha Research Org',
+    apiKey: 'mesh-key-alpha-dev',
+    tier: 'enterprise',
+  },
+  {
+    id: 'tenant-clinical',
+    label: 'Clinical Operations Unit',
+    apiKey: 'mesh-key-clinical-dev',
+    tier: 'regulated',
+  },
+];
+
+export interface MeshHealth {
+  status: string;
+  healthy_services: number;
+  total_services: number;
+  services: Record<
+    string,
+    {
+      healthy: boolean;
+      url: string;
+      latency_ms: number;
+      error?: string;
+    }
+  >;
+  metrics: MetricsSnapshot;
+}
+
+export interface MetricsSnapshot {
+  requests_total: number;
+  firewall_blocks_total: number;
+  failovers_total: number;
+  abstentions_total: number;
+  audit_events_total: number;
+  flywheel_runs_total: number;
+  hops: Record<
+    string,
+    {
+      count: number;
+      sum_ms: number;
+      avg_ms: number;
+      p50_ms?: number;
+      p95_ms?: number;
+    }
+  >;
+}
+
+export interface RuntimePolicy {
+  rag_top_k: number;
+  abstain_on_low_support: boolean;
+  firewall_mode: 'enforce' | 'audit';
+  clinical_escalate_red_flags: boolean;
+}
+
+export interface ChaosBurstSummary {
+  requested: number;
+  served: number;
+  dropped: number;
+  failover_count: number;
+  backend_distribution: Record<string, number>;
+  p50_ms: number;
+  p95_ms: number;
+  max_ms: number;
+  wall_ms: number;
+  fault_primary_503: boolean;
+  timestamp_utc: string;
+}
+
+export interface ChaosState {
+  fault_primary_503: boolean;
+  primary_upstream_url?: string | null;
+  last_updated?: string | null;
+  last_burst?: ChaosBurstSummary | null;
+  upstream_applied?: boolean;
+  inferlens_metrics?: Record<string, unknown>;
+}
+
+export interface SseEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+export interface TraceRecord {
+  trace_id: string;
+  request_id: string;
+  tenant_id: string;
+  workflow: string;
+  outcome: string;
+  status_code: number;
+  total_latency_ms: number;
+  firewall_decision: string | null;
+  inferlens_backend: string | null;
+  failover_triggered: boolean;
+  rag_abstained: boolean;
+  citation_count: number;
+  clinical_case_id: string | null;
+  phi_redactions: number;
+  created_at: string;
+  spans: Array<{
+    span_id: string;
+    hop_name: string;
+    status_code: number;
+    outcome: string;
+    latency_ms: number;
+    metadata: Record<string, unknown>;
+  }>;
+}
+
+export interface HitlCase {
+  case_id: string;
+  status: string;
+  sanitized_note: string;
+  created_at?: string;
+  triage?: {
+    acuity?: string;
+    abstained?: boolean;
+    decision_status?: string;
+    calibrated_confidence?: number;
+    recommended_disposition?: string;
+    abstention_triggers?: string[];
+  };
+  phi_receipt?: {
+    total_redactions?: number;
+  };
+  signatures?: Array<{
+    decision: string;
+    signer_name: string;
+    signer_role: string;
+    rationale: string;
+    signed_at?: string;
+  }>;
+}
+
+export interface VaultVerifyResult {
+  valid: boolean;
+  signatures_valid?: boolean;
+  vault?: {
+    valid: boolean;
+    event_count: number;
+    merkle_root: string;
+    head_hash: string;
+  };
+}
+
+export async function apiJson<T>(
+  path: string,
+  apiKey: string,
+  init?: RequestInit
+): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  const resp = await fetch(path, { ...init, headers });
+  const data = await resp.json();
+  if (!resp.ok && resp.status !== 403) {
+    throw new Error(data?.detail || `HTTP ${resp.status}`);
+  }
+  return data as T;
+}
+
+export async function consumeSsePost(
+  path: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  onEvent: (ev: SseEvent) => void
+): Promise<void> {
+  const resp = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': apiKey,
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok || !resp.body) {
+    const txt = await resp.text();
+    throw new Error(`SSE stream error (${resp.status}): ${txt}`);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const flushChunk = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      const joined = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(joined) as Record<string, unknown>;
+        onEvent({ event: eventName, data: parsed });
+      } catch {
+        onEvent({ event: eventName, data: { raw: joined } });
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx = buffer.indexOf('\n\n');
+    while (idx !== -1) {
+      const block = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 2);
+      if (block) flushChunk(block);
+      idx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) {
+    flushChunk(buffer.trim());
+  }
+}

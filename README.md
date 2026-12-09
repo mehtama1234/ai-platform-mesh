@@ -11,7 +11,7 @@ Client (X-API-Key or Bearer HS256 JWT + W3C traceparent)
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ ai-platform-mesh (:8080)                                                │
 │ Auth & Sliding-Window Rate Limiter · W3C Trace · Prometheus /metrics    │
-│ Signal-Desk Control Plane UI (/) · SQLite / PostgreSQL Trace Ledger     │
+│ Signal-Desk Command Studio (/, React+TS+Vite) · SQLite / Postgres Ledger│
 └────┬──────────────┬───────────────┬───────────────────┬─────────────────┘
      │ Hop 1        │ Hop 2         │ Hop 3             │ Hop 4
      ▼              ▼               ▼                   ▼
@@ -45,6 +45,27 @@ Verified locally via `scripts/chaos_load_test.py` (`mode: local_live_6service_me
 | Multi-Tenant Trace Isolation | `tenant-alpha`: 24 traces, `tenant-clinical`: 3 traces (strictly isolated) |
 | Receipt SHA-256 | `efbbc7343bac263e4b44f0f2c71c879ec30bb7194373dd2462239f6378a945e8` |
 
+## Live Streaming Signal Desk Command Studio (`web/` -> `static/`)
+
+Compiled zero-CDN React 18 + TypeScript + Vite SPA served directly by FastAPI at `/` and `/assets/*` (with clean fallback to the inline console if `static/index.html` is absent). Features warm alabaster (`research-light`) and deep slate (`research-dark`) themes, live 6-service health strip, tenant switcher (`tenant-alpha` / `tenant-clinical`), and 4 interactive workspaces:
+
+1. **Live Execution (`#execute`)**: Real-time 5-hop SSE pipeline (`POST /v1/mesh/execute/stream`) with preset scenarios (*Grounded RAG*, *Clinical Note with PHI*, *OWASP Prompt Injection*, *Unanswerable Query*), live latency bars, W3C `traceparent`, verified citation cards, PHI redaction pills, and firewall block / abstention callouts.
+2. **Chaos & Failover (`#chaos`)**: Live primary upstream HTTP 503 fault toggle (`POST /v1/mesh/chaos/upstream`), 10-request concurrent burst runner (`POST /v1/mesh/chaos/burst`), runtime policy threshold controls (`POST /v1/mesh/policy`), and Prometheus per-hop p50/p95 latency telemetry.
+3. **Clinician HITL & Audit Vault (`#hitl`)**: Split-pane clinician review queue (`GET /v1/mesh/hitl/queue`), 21 CFR Part 11 electronic sign-off (`POST /v1/mesh/hitl/{case_id}/sign`), live Merkle Vault verification badge (`GET /v1/mesh/hitl/verify`), and 1-click inspection ZIP export (`POST /v1/mesh/hitl/export`).
+4. **DPO Flywheel & Traces (`#flywheel`)**: Real-time SSE closed-loop alignment flywheel (`POST /v1/mesh/flywheel/stream`) with before/after holdout win-rate bars, best beta, KL divergence, hash-chained ablation ledger entry, and click-to-inspect tenant trace waterfalls (`GET /v1/mesh/traces/{trace_id}`).
+
+### Verified Full-Stack Playwright E2E Matrix (`reports/mesh_ui_e2e_receipt.json`)
+
+Verified via `scripts/verify_mesh_ui.py` against all 6 live services in headless Chromium:
+
+| Studio Verification Gate | Measured Result |
+|---|---|
+| Static Bundle Integrity | `3` compiled assets scanned, `0` external CDN URLs, `0` banned clichés |
+| Layout & Theme Matrix (`1280×800` & `390×844` × Light & Dark × 4 Views) | `16 / 16` passed, `0` horizontal overflows, `0` console/page errors, `0` external requests |
+| WCAG AA Contrast Ratio | Light: body `15.52:1`, heading `16.91:1`, muted `7.43:1` · Dark: body `16.86:1`, heading `15.58:1`, muted `7.91:1` |
+| Interactive Live E2E Flows | Grounded RAG SSE (`GROUNDED` + W3C `traceparent`), OWASP Injection (`BLOCKED_BY_FIREWALL`), Chaos 503 Burst (`10/10` served, `0` dropped, `10` failovers), Clinician HITL Sign-Off (`MERKLE VAULT: VALID`), DPO Flywheel SSE (`100%` cleaned win-rate + ledger hash) |
+| Signed Receipt SHA-256 | `65f38f8e3a722e4b9a7974733f721c58384eb439e5b1a1d68d2185ff52441709` |
+
 ## Quickstart
 
 ### 1. Local Development (`uv`)
@@ -75,13 +96,20 @@ docker compose up --build
 
 | Method & Path | Auth | Description |
 |---|---|---|
-| `GET /` | Public | Zero-CDN Signal-Desk Live Platform Mesh Console (5-hop topology, trace waterfall, flywheel trigger) |
+| `GET /` & `/assets/*` | Public | Compiled zero-CDN Signal Desk Command Studio SPA (with inline HTML fallback) |
 | `GET /health` | Public | Control-plane liveness probe |
 | `GET /v1/mesh/health` | Public | Live health probe across all 5 downstream services + telemetry snapshot |
 | `POST /v1/auth/token` | API Key in body | Mint an HMAC-SHA256 JWT (`Bearer` token) scoped to a tenant |
 | `POST /v1/mesh/execute` | `X-API-Key` or `Bearer` JWT | Execute multi-hop pipeline (`workflow`: `rag`, `clinical`, or `chat`) with W3C `traceparent` |
-| `POST /v1/mesh/flywheel` | `X-API-Key` or `Bearer` JWT | Collect clinician overrides from Hop 4 and run DataForge Align hygiene audit + CPU DPO smoke sweep |
-| `GET /v1/mesh/traces` | `X-API-Key` or `Bearer` JWT | List tenant-isolated traces, per-hop spans, and flywheel runs |
+| `POST /v1/mesh/execute/stream` | `X-API-Key` or `Bearer` JWT | Real-time hop-by-hop SSE execution stream (`trace_started`, `hop_*`, `firewall_blocked`, `failover_triggered`, `citation_verified`, `abstention_triggered`, `audit_sealed`, `done`) |
+| `POST /v1/mesh/chaos/upstream` & `GET /v1/mesh/chaos/state` | `X-API-Key` or `Bearer` JWT | Toggle live primary upstream HTTP 503 fault injection and inspect InferLens failover telemetry |
+| `POST /v1/mesh/chaos/burst` | `X-API-Key` or `Bearer` JWT | Run N concurrent mesh requests and report served/dropped counts, failovers, backend split, and p50/p95 latency |
+| `GET/POST /v1/mesh/policy` | `X-API-Key` or `Bearer` JWT | Inspect and update live runtime policy thresholds (`rag_top_k`, `abstain_on_low_support`, `firewall_mode`, `clinical_escalate_red_flags`) |
+| `GET /v1/mesh/hitl/queue` & `POST /v1/mesh/hitl/{case_id}/sign` | `X-API-Key` or `Bearer` JWT | Proxy live clinician HITL review queue and 21 CFR Part 11 electronic sign-off |
+| `GET /v1/mesh/hitl/verify` & `POST/GET /v1/mesh/hitl/export` | `X-API-Key` or `Bearer` JWT | Proxy live Merkle vault integrity verification and 21 CFR Part 11 ZIP bundle export/download |
+| `POST /v1/mesh/flywheel` & `/v1/mesh/flywheel/stream` | `X-API-Key` or `Bearer` JWT | Closed-loop clinician override collection + DataForge Align hygiene audit & DPO beta sweep (JSON or SSE) |
+| `GET /v1/mesh/traces` & `/v1/mesh/traces/{trace_id}` | `X-API-Key` or `Bearer` JWT | List tenant-isolated traces or inspect full per-hop span breakdown for a single trace |
+| `GET /v1/mesh/metrics/summary` | Optional | Structured JSON summary of live Prometheus counters, hop p50/p95 latencies, policy, and recent traces |
 | `GET /metrics` | Public | Prometheus `text/plain; version=0.0.4` scrape endpoint |
 
 ## Prometheus SLO Alert Rules

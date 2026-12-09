@@ -159,11 +159,14 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(ordered[idx], 2)
 
 
-async def run_live_e2e(output_path: Path) -> dict[str, Any]:
+def start_live_mesh_stack(
+    *,
+    static_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Boot all 5 real sibling FastAPI services + 2 mock upstreams + ai-platform-mesh on localhost TCP ports."""
     os.environ["NO_PROXY"] = "127.0.0.1,localhost"
     os.environ["no_proxy"] = "127.0.0.1,localhost"
 
-    # Import all 5 real sibling FastAPI factories + platform-mesh
     from clinical_audit.api import create_app as create_clinical_app
     from dataforge_align.api import create_app as create_dataforge_app
     from inferlens_bench.gateway import create_gateway_app as create_inferlens_app
@@ -237,7 +240,9 @@ async def run_live_e2e(output_path: Path) -> dict[str, Any]:
         vericite_url=f"http://127.0.0.1:{p_vericite}",
         clinical_url=f"http://127.0.0.1:{p_clinical}",
         dataforge_url=f"http://127.0.0.1:{p_dataforge}",
+        primary_upstream_url=f"http://127.0.0.1:{p_up_primary}",
         database_url=f"sqlite:///{tmpdir / 'platform_mesh.sqlite'}",
+        static_dir=str(static_dir or (REPO_ROOT / "static")),
     )
     mesh_app = create_mesh_app(mesh_cfg)
 
@@ -255,10 +260,29 @@ async def run_live_e2e(output_path: Path) -> dict[str, Any]:
         srv.start()
         servers.append(srv)
 
-    mesh_url = f"http://127.0.0.1:{p_mesh}"
-    clinical_url = f"http://127.0.0.1:{p_clinical}"
-    primary_url = f"http://127.0.0.1:{p_up_primary}"
-    inferlens_url = f"http://127.0.0.1:{p_inferlens}"
+    return {
+        "servers": servers,
+        "tmpdir": tmpdir,
+        "mesh_url": f"http://127.0.0.1:{p_mesh}",
+        "clinical_url": f"http://127.0.0.1:{p_clinical}",
+        "primary_url": f"http://127.0.0.1:{p_up_primary}",
+        "inferlens_url": f"http://127.0.0.1:{p_inferlens}",
+        "dataforge_ledger": dataforge_ledger,
+        "primary_state": primary_state,
+        "secondary_state": secondary_state,
+    }
+
+
+async def run_live_e2e(output_path: Path) -> dict[str, Any]:
+    stack = start_live_mesh_stack()
+    servers: list[ThreadedUvicorn] = stack["servers"]
+    mesh_url = stack["mesh_url"]
+    clinical_url = stack["clinical_url"]
+    primary_url = stack["primary_url"]
+    inferlens_url = stack["inferlens_url"]
+    dataforge_ledger = stack["dataforge_ledger"]
+    primary_state = stack["primary_state"]
+    secondary_state = stack["secondary_state"]
 
     try:
         async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
