@@ -1,0 +1,79 @@
+# Google Cloud Run (Knative Serving) manifest for AI Platform Mesh
+# Deploy with: gcloud run services replace deploy/cloudrun.yaml --region us-central1
+
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ai-platform-mesh
+  labels:
+    app.kubernetes.io/name: ai-platform-mesh
+    app.kubernetes.io/component: control-plane
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 60
+      containers:
+        - name: ai-platform-mesh
+          image: gcr.io/PROJECT_ID/ai-platform-mesh:latest
+          command:
+            - platform-mesh
+          args:
+            - serve
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+          ports:
+            - name: http1
+              containerPort: 8000
+          env:
+            - name: PLATFORM_MESH_HOST
+              value: "0.0.0.0"
+            - name: PLATFORM_MESH_PORT
+              value: "8000"
+            - name: PLATFORM_MESH_DEMO_MODE
+              value: "true"
+            - name: PLATFORM_MESH_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-mesh-jwt-secret
+                  key: latest
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: platform-mesh-database-url
+                  key: latest
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3

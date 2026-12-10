@@ -1,0 +1,33 @@
+# Render Blueprint for AI Platform Mesh + Managed PostgreSQL
+# Deploy with: https://render.com/deploy
+
+databases:
+  - name: ai-platform-mesh-db
+    databaseName: platform_mesh
+    user: mesh
+    plan: free
+
+services:
+  - type: web
+    name: ai-platform-mesh
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: platform-mesh serve --host 0.0.0.0 --port 8000
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: PLATFORM_MESH_HOST
+        value: "0.0.0.0"
+      - key: PLATFORM_MESH_PORT
+        value: "8000"
+      - key: PLATFORM_MESH_DEMO_MODE
+        value: "true"
+      - key: PLATFORM_MESH_JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ai-platform-mesh-db
+          property: connectionString

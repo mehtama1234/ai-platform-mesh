@@ -1,5 +1,9 @@
 # AI Platform Mesh
 
+[![CI](https://github.com/mehtama1234/ai-platform-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/mehtama1234/ai-platform-mesh/actions/workflows/ci.yml)
+
+[Portfolio Hub](https://mehtama1234.github.io/ai-engineering-portfolio/) · [Flagship Showcase](https://mehtama1234.github.io/ai-engineering-portfolio/flagships.html) · [12-Slide Deck](https://mehtama1234.github.io/ai-engineering-portfolio/deck.html) · [1-Page Brief](https://mehtama1234.github.io/ai-engineering-portfolio/one-pager.html) · [Live Production Mesh](https://github.com/mehtama1234/ai-platform-mesh)
+
 Multi-tenant 5-hop AI control plane that connects five independent FastAPI services—**TrustPlane Firewall**, **InferLens Bench**, **VeriCite RAG**, **Clinical Audit Workbench**, and **DataForge Align**—into a single observable production pipeline with W3C `traceparent` propagation, HMAC-SHA256 JWT + API-key tenant isolation, Prometheus SLO instrumentation, Grafana dashboards, PostgreSQL/SQLite persistence, and a closed-loop clinician-override alignment flywheel.
 
 ## Architecture
@@ -54,6 +58,15 @@ Compiled zero-CDN React 18 + TypeScript + Vite SPA bundling local `.woff2` fonts
 3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode).
 4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, and closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure.
 
+### Live 6-Service Walkthrough Video & 2×2 Storyboard
+
+Recorded directly against all 6 live local services via `scripts/record_walkthrough.py` (Playwright headless Chromium, `1280×720` WebM):
+
+- **Walkthrough Video**: [docs/media/platform-mesh-walkthrough.webm](docs/media/platform-mesh-walkthrough.webm)
+- **2×2 Keyframe Storyboard**:
+
+![Live 6-Service Walkthrough Storyboard](docs/screenshots/walkthrough-storyboard.png)
+
 ### Live DPR-2 Screenshots
 
 | Step 1 · Overview (`1440×900` Light) | Step 2 · Architectural Cutaway (`1440×900`) |
@@ -101,6 +114,27 @@ Wires all 6 services + PostgreSQL 16 (with healthcheck and `migrations/001_init.
 ```bash
 docker compose up --build
 ```
+
+### 3. 1-Command Public Cloud Deployment (Fly.io · Render · Cloud Run)
+
+Ready-to-deploy manifests are included for three managed container platforms, all wired to port `8000` with `/health` probes:
+
+- **Fly.io** ([fly.toml](fly.toml)):
+  ```bash
+  fly launch --no-deploy && fly deploy
+  ```
+- **Render Blueprint** ([render.yaml](render.yaml) — Docker web service + managed PostgreSQL `free` plan):
+  Deploy directly from the repository root via Render Blueprints.
+- **Google Cloud Run** ([deploy/cloudrun.yaml](deploy/cloudrun.yaml) — Knative `Service` with readiness/liveness probes & secret refs):
+  ```bash
+  gcloud run services replace deploy/cloudrun.yaml --region us-central1
+  ```
+- **Post-Deploy Live Smoke Check** ([scripts/smoke_live_url.py](scripts/smoke_live_url.py)):
+  ```bash
+  python scripts/smoke_live_url.py --base-url https://ai-platform-mesh.fly.dev
+  # Optional authenticated pipeline probe:
+  python scripts/smoke_live_url.py --base-url https://ai-platform-mesh.fly.dev --api-key mesh-key-alpha-dev
+  ```
 
 ## HTTP API Reference
 
