@@ -152,7 +152,7 @@ SIGNAL_DESK_HTML = """<!DOCTYPE html>
   .badge.danger { color: var(--danger); border-color: rgba(239,68,68,0.4); }
   main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 48px; }
   .topo {
-    display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 18px;
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 18px;
   }
   @media (max-width: 960px) { .topo { grid-template-columns: 1fr 1fr; } }
   .hop-node {
@@ -210,6 +210,7 @@ SIGNAL_DESK_HTML = """<!DOCTYPE html>
     <div class="hop-node"><div class="hop-num">Hop 3</div><div class="hop-title">VeriCite RAG</div><div class="hop-meta" id="hop-vericite">Checking...</div></div>
     <div class="hop-node"><div class="hop-num">Hop 4</div><div class="hop-title">Clinical Audit</div><div class="hop-meta" id="hop-clinical">Checking...</div></div>
     <div class="hop-node"><div class="hop-num">Hop 5</div><div class="hop-title">DataForge Align</div><div class="hop-meta" id="hop-dataforge">Checking...</div></div>
+    <div class="hop-node"><div class="hop-num">Hop 6</div><div class="hop-title">Semantic Trust Plane</div><div class="hop-meta" id="hop-semantic">OKF↔Ossie SHA-256</div></div>
   </section>
 
   <section class="kpi-row">
@@ -241,6 +242,7 @@ SIGNAL_DESK_HTML = """<!DOCTYPE html>
       <textarea id="prompt">What is the sign convention of SQLite FTS5 bm25() scores?</textarea>
       <div class="row">
         <button class="primary" onclick="executeMesh()">Run Pipeline</button>
+        <button onclick="runGovernedSemantic()">Run Hop 6 Governed Answer</button>
         <button class="warn" onclick="runFlywheel()">Trigger Hop 5 Flywheel</button>
         <button onclick="refreshAll()">Refresh Telemetry</button>
       </div>
@@ -356,6 +358,21 @@ async function refreshAll() {
       </tr>
     `).join("");
   }
+}
+async function runGovernedSemantic() {
+  const apiKey = document.getElementById("api-key").value.trim();
+  const question = document.getElementById("prompt").value.trim() || "What was Q3 Net Revenue by customer segment?";
+  const out = document.getElementById("exec-output");
+  out.textContent = "Executing Hop 1 (Firewall) -> Hop 3 (VeriCite RAG) + Hop 6 (Semantic Trust Plane)...";
+  const res = await fetch("/v1/mesh/governed-answer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
+    body: JSON.stringify({
+      question,
+      semantic: { concept_id: "concept.net_revenue", user_id: "alice", role: "finance_analyst", org_id: "org-us", group_by: ["customer_segment"], filters: { fiscal_quarter: "Q3-2026" } }
+    })
+  });
+  out.textContent = JSON.stringify(await res.json(), null, 2);
 }
 refreshAll();
 </script>
