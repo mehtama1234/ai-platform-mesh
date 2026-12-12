@@ -86,6 +86,17 @@ services:
       timeout: 3s
       retries: 5
 
+  semantic-trust-plane:
+    build:
+      context: ../semantic-trust-plane
+    ports:
+      - "8006:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   platform-mesh:
     build:
       context: .
@@ -99,6 +110,7 @@ services:
       VERICITE_URL: http://vericite-rag:8000
       CLINICAL_URL: http://clinical-audit-workbench:8000
       DATAFORGE_URL: http://dataforge-align:8000
+      SEMANTIC_URL: http://semantic-trust-plane:8000
     ports:
       - "8080:8080"
     depends_on:
@@ -113,6 +125,8 @@ services:
       clinical-audit-workbench:
         condition: service_healthy
       dataforge-align:
+        condition: service_healthy
+      semantic-trust-plane:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
