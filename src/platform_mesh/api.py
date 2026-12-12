@@ -105,6 +105,11 @@ class SemanticQueryRequest(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
 
 
+class GovernedAnswerRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    semantic: SemanticQueryRequest
+
+
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -945,6 +950,37 @@ def create_app(
         )
         trace = parse_or_create_trace(traceparent=traceparent)
         return await orchestrator.run_semantic_eval(auth=auth_ctx, trace=trace)
+
+    @app.post("/v1/mesh/governed-answer")
+    async def governed_answer(
+        req: GovernedAnswerRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.run_governed_answer(
+            auth=auth_ctx,
+            trace=trace,
+            question=req.question,
+            semantic_payload=req.semantic.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
 
     @app.get("/metrics")
     async def prometheus_metrics() -> PlainTextResponse:

@@ -1557,3 +1557,72 @@ class MeshOrchestrator:
             "mesh_hop": "hop-6-semantic-trust-plane",
             "traceparent": trace.traceparent,
         }
+
+    async def run_governed_answer(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        question: str,
+        semantic_payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """SPEC-03 Composite Hop 1 (Firewall) -> Hop 3 (VeriCite RAG) + Hop 6 (Semantic Trust Plane)."""
+        headers = trace.propagation_headers(auth.tenant_id)
+
+        # Hop 1: TrustPlane Firewall prompt screening
+        fw_resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.trustplane_url}/v1/chat/completions",
+            headers=headers,
+            json_body={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": question}]},
+        )
+        if fw_resp.status_code == 403:
+            self.metrics.record_audit_event(auth.tenant_id, "governed_answer_firewall_block")
+            return 403, {
+                "status": "FIREWALL_BLOCKED",
+                "traceparent": trace.traceparent,
+                "firewall": fw_resp.json(),
+            }
+
+        sanitized_q = _extract_sanitized_prompt(fw_resp.json(), question)
+
+        # Hop 3 (VeriCite RAG) + Hop 6 (Semantic Trust Plane) concurrently
+        rag_resp, sem_resp = await asyncio.gather(
+            self._request_with_retry(
+                "POST",
+                f"{self.config.vericite_url}/v1/query",
+                headers=headers,
+                json_body={"query": sanitized_q, "top_k": self.runtime_policy.get("rag_top_k", 5)},
+            ),
+            self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/query",
+                headers=headers,
+                json_body=semantic_payload,
+            ),
+        )
+        rag_body = rag_resp.json()
+        sem_body = sem_resp.json()
+
+        # Verify zero-split-brain: if RAG returned an OKF doc hash, it must match Semantic Trust Plane's okf_sha256
+        rag_okf_sha = rag_body.get("okf_sha256")
+        sem_okf_sha = sem_body.get("okf_sha256")
+        split_brain_checked = bool(rag_okf_sha and sem_okf_sha)
+        zero_split_brain = (rag_okf_sha == sem_okf_sha) if split_brain_checked else True
+
+        final_status = sem_body.get("status", "UNKNOWN")
+        if not zero_split_brain:
+            final_status = "DRIFT_BLOCKED"
+
+        self.metrics.record_audit_event(auth.tenant_id, f"governed_answer_{str(final_status).lower()}")
+        return 200, {
+            "status": final_status,
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "zero_split_brain": zero_split_brain,
+            "okf_sha256_rag": rag_okf_sha,
+            "okf_sha256_semantic": sem_okf_sha,
+            "policy_explanation": rag_body,
+            "semantic_result": sem_body,
+        }
