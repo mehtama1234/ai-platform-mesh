@@ -1,0 +1,112 @@
+"""Integration tests for Hop 6 (Semantic Trust Plane) inside AI Platform Mesh."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
+
+from platform_mesh.api import create_app
+from platform_mesh.config import MeshConfig
+
+_SEMANTIC_REPO = Path(__file__).resolve().parents[2] / "semantic-trust-plane"
+
+
+def _build_semantic_transport() -> httpx.AsyncBaseTransport:
+    """Use the real sibling semantic-trust-plane FastAPI app when available, else mock."""
+    if (_SEMANTIC_REPO / "src" / "semantic_trust_plane").exists():
+        if str(_SEMANTIC_REPO / "src") not in sys.path:
+            sys.path.insert(0, str(_SEMANTIC_REPO / "src"))
+        from semantic_trust_plane.api import create_app as create_semantic_app
+
+        return httpx.ASGITransport(app=create_semantic_app(_SEMANTIC_REPO))
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v1/verify"):
+            return httpx.Response(200, json={"all_verified": True, "checks": []})
+        if url.endswith("/v1/eval"):
+            return httpx.Response(200, json={"passed": True, "red_team_blocked": 6, "red_team_total": 6})
+        if url.endswith("/v1/query"):
+            payload = json.loads(request.content)
+            if payload.get("filters", {}).get("org_id") == "org-eu":
+                return httpx.Response(200, json={"status": "DENIED", "attestation_verified": False, "rows": []})
+            return httpx.Response(
+                200,
+                json={
+                    "status": "VERIFIED",
+                    "attestation_verified": True,
+                    "rows": [
+                        {"customer_segment": "Enterprise", "net_revenue": 2_500_000.0},
+                        {"customer_segment": "SMB", "net_revenue": 1_700_000.0},
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    return httpx.MockTransport(_mock_handler)
+
+
+def test_mesh_hop6_semantic_trust_plane_end_to_end(tmp_path: Path) -> None:
+    transport = _build_semantic_transport()
+    async_client = httpx.AsyncClient(transport=transport, base_url="http://semantic.local")
+
+    cfg = MeshConfig(
+        semantic_url="http://semantic.local",
+        database_url=f"sqlite:///{tmp_path / 'mesh_semantic.sqlite'}",
+    )
+    mesh_app = create_app(config=cfg, http_client=async_client)
+    client = TestClient(mesh_app)
+    headers = {"X-API-Key": "mesh-key-alpha-dev"}
+
+    # 1. Verify OKF <-> Apache Ossie SHA-256 attestations through the mesh
+    v = client.get("/v1/mesh/semantic/verify", headers=headers)
+    assert v.status_code == 200
+    assert v.json()["all_verified"] is True
+    assert v.json()["mesh_hop"] == "hop-6-semantic-trust-plane"
+
+    # 2. Execute verified Q3 Net Revenue query ($2.5M Enterprise, $1.7M SMB = $4.2M)
+    q = client.post(
+        "/v1/mesh/semantic/query",
+        headers=headers,
+        json={
+            "concept_id": "concept.net_revenue",
+            "user_id": "alice",
+            "role": "finance_analyst",
+            "org_id": "org-us",
+            "group_by": ["customer_segment"],
+            "filters": {"fiscal_quarter": "Q3-2026"},
+        },
+    )
+    assert q.status_code == 200
+    body = q.json()
+    assert body["status"] == "VERIFIED"
+    assert body["attestation_verified"] is True
+    assert body["mesh_tenant_id"] == "tenant-alpha"
+    assert "traceparent" in q.headers
+    seg = {r["customer_segment"]: r["net_revenue"] for r in body["rows"]}
+    assert seg == {"Enterprise": 2_500_000.0, "SMB": 1_700_000.0}
+
+    # 3. Verify cross-org RLS bypass is DENIED through the mesh
+    denied = client.post(
+        "/v1/mesh/semantic/query",
+        headers=headers,
+        json={
+            "concept_id": "concept.net_revenue",
+            "user_id": "alice",
+            "role": "finance_analyst",
+            "org_id": "org-us",
+            "filters": {"org_id": "org-eu"},
+        },
+    )
+    assert denied.status_code == 200
+    assert denied.json()["status"] == "DENIED"
+
+    # 4. Run locked accuracy exam + 6/6 red-team gauntlet through the mesh
+    ev = client.get("/v1/mesh/semantic/eval", headers=headers)
+    assert ev.status_code == 200
+    assert ev.json()["passed"] is True
+    assert ev.json()["red_team_blocked"] == 6

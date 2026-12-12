@@ -94,6 +94,17 @@ class RoleStampRequest(BaseModel):
     clinician_disposition: str | None = None
 
 
+class SemanticQueryRequest(BaseModel):
+    concept_id: str = Field(..., min_length=1)
+    user_id: str = "alice"
+    role: str = "finance_analyst"
+    org_id: str = "org-us"
+    allow_cross_org: bool = False
+    group_by: list[str] = Field(default_factory=list)
+    filters: dict[str, str] = Field(default_factory=dict)
+    requested_fields: list[str] = Field(default_factory=list)
+
+
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -876,6 +887,64 @@ def create_app(
         if trace_obj is None:
             raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
         return trace_obj
+
+    @app.post("/v1/mesh/semantic/query")
+    async def semantic_query(
+        req: SemanticQueryRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.run_semantic_query(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/semantic/verify")
+    async def semantic_verify(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        return await orchestrator.verify_semantic_attestations(auth=auth_ctx, trace=trace)
+
+    @app.get("/v1/mesh/semantic/eval")
+    async def semantic_eval(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent)
+        return await orchestrator.run_semantic_eval(auth=auth_ctx, trace=trace)
 
     @app.get("/metrics")
     async def prometheus_metrics() -> PlainTextResponse:

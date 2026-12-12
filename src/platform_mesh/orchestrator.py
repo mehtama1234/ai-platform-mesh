@@ -1495,3 +1495,65 @@ class MeshOrchestrator:
             headers=trace.propagation_headers(auth.tenant_id),
         )
         return resp.status_code, resp.content
+
+    # --- Hop 6: Semantic Trust Plane (OKF + Apache Ossie + SHA-256 + RLS) ---
+
+    async def run_semantic_query(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        t0 = time.perf_counter()
+        resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.semantic_url}/v1/query",
+            headers=trace.propagation_headers(auth.tenant_id),
+            json_body=payload,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        body = resp.json()
+        self.metrics.record_audit_event(auth.tenant_id, f"semantic_{str(body.get('status', 'unknown')).lower()}")
+        return resp.status_code, {
+            **body,
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "hop_latency_ms": latency_ms,
+        }
+
+    async def verify_semantic_attestations(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+    ) -> dict[str, Any]:
+        resp = await self._request_with_retry(
+            "GET",
+            f"{self.config.semantic_url}/v1/verify",
+            headers=trace.propagation_headers(auth.tenant_id),
+        )
+        return {
+            **resp.json(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "traceparent": trace.traceparent,
+        }
+
+    async def run_semantic_eval(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+    ) -> dict[str, Any]:
+        resp = await self._request_with_retry(
+            "GET",
+            f"{self.config.semantic_url}/v1/eval",
+            headers=trace.propagation_headers(auth.tenant_id),
+        )
+        return {
+            **resp.json(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "traceparent": trace.traceparent,
+        }

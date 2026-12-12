@@ -17,7 +17,7 @@ class TenantPolicy:
     api_key: str
     tier: str = "standard"
     rate_limit_rpm: int = 120
-    allowed_workflows: tuple[str, ...] = ("rag", "clinical", "chat", "flywheel")
+    allowed_workflows: tuple[str, ...] = ("rag", "clinical", "chat", "flywheel", "semantic")
 
 
 def default_tenants() -> dict[str, TenantPolicy]:
@@ -56,6 +56,7 @@ class MeshConfig:
     vericite_url: str = "http://127.0.0.1:8003"
     clinical_url: str = "http://127.0.0.1:8004"
     dataforge_url: str = "http://127.0.0.1:8005"
+    semantic_url: str = "http://127.0.0.1:8006"
     primary_upstream_url: str | None = None
 
     database_url: str = "sqlite:///platform_mesh.sqlite"
@@ -83,7 +84,10 @@ class MeshConfig:
                     tier=item.get("tier", "standard"),
                     rate_limit_rpm=int(item.get("rate_limit_rpm", 120)),
                     allowed_workflows=tuple(
-                        item.get("allowed_workflows", ("rag", "clinical", "chat", "flywheel"))
+                        item.get(
+                            "allowed_workflows",
+                            ("rag", "clinical", "chat", "flywheel", "semantic"),
+                        )
                     ),
                 )
                 tenants[policy.tenant_id] = policy
@@ -94,6 +98,7 @@ class MeshConfig:
             vericite_url=os.getenv("VERICITE_URL", "http://127.0.0.1:8003").rstrip("/"),
             clinical_url=os.getenv("CLINICAL_URL", "http://127.0.0.1:8004").rstrip("/"),
             dataforge_url=os.getenv("DATAFORGE_URL", "http://127.0.0.1:8005").rstrip("/"),
+            semantic_url=os.getenv("SEMANTIC_URL", "http://127.0.0.1:8006").rstrip("/"),
             primary_upstream_url=(
                 os.getenv("PRIMARY_UPSTREAM_URL", "").rstrip("/") or None
             ),
