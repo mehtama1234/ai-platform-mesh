@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
 <title>Console · Mesh</title>
-<meta name="claude:search" content="Clickable prototype of AI Platform Mesh, a five-hop AI control plane, drawn as a 2.5D isometric scale model on warm paper. Toggle a primary upstream outage, replay recorded traces in a console, check every number against its source line, flip a five-slide deck and run five test tasks. Engineering drawing, technical explainer.">
+<meta name="claude:search" content="Clickable prototype of AI Platform Mesh, a six-hop AI control plane, drawn as a 2.5D isometric scale model on warm paper. Toggle a primary upstream outage, replay recorded traces in a console, check every number against its source line, flip a five-slide deck and run five test tasks. Engineering drawing, technical explainer.">
 <meta name="proto-page" content="app">
 <link rel="stylesheet" href="kit/s2s-tokens.css">
 <link rel="stylesheet" href="kit/site.css">
@@ -23,7 +23,7 @@
 <section class="band"><div class="wrap" id="console" data-state="empty">
 <p class="eyebrow">CONSOLE · TRACE REPLAY</p>
 <h1>Pick a request. <em>Watch it hop.</em></h1>
-<p class="lead">Run trace calls this server: POST /v1/mesh/chaos/upstream, then POST /v1/mesh/execute. The hop services must be running for a trace to finish; if they are not, you get the error state.</p>
+<p class="lead">Run trace calls this server: POST /v1/mesh/chaos/upstream, then POST /v1/mesh/execute; the governed answer calls POST /v1/mesh/governed-answer. The hop services must be running for a trace to finish; if they are not, you get the error state.</p>
 <div class="statebar" role="group" aria-label="Preview a state"><span class="lbl">PREVIEW STATE</span>
 <button class="chip" type="button" data-showstate="empty">Empty</button><button class="chip" type="button" data-showstate="loading">Loading</button><button class="chip" type="button" data-showstate="error">Error</button><button class="chip" type="button" data-showstate="populated">Populated</button></div>
 <div class="console-grid">
@@ -34,6 +34,7 @@
 <label class="checkrow"><input type="radio" name="sc" value="injection"> Injection attempt</label>
 <label class="checkrow"><input type="radio" name="sc" value="unanswerable"> Unanswerable question</label>
 <label class="checkrow"><input type="radio" name="sc" value="clinical"> Clinical case (synthetic)</label>
+<label class="checkrow"><input type="radio" name="sc" value="governed"> Governed answer (hop 6)</label>
 </fieldset>
 <div class="field" style="margin:8px 0"><label for="key">API key (X-API-Key)</label><input type="text" id="key" name="key" autocomplete="off" placeholder="local development: mesh-key-alpha-dev"></div>
 <span class="err" id="formerr" role="alert"></span>
