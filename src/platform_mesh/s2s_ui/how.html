@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>How it works · Mesh</title>
+<meta name="claude:search" content="Clickable prototype of AI Platform Mesh, a five-hop AI control plane, drawn as a 2.5D isometric scale model on warm paper. Toggle a primary upstream outage, replay recorded traces in a console, check every number against its source line, flip a five-slide deck and run five test tasks. Engineering drawing, technical explainer.">
+<meta name="proto-page" content="how">
+<link rel="stylesheet" href="kit/s2s-tokens.css">
+<link rel="stylesheet" href="kit/site.css">
+<link rel="stylesheet" href="p.css">
+<style>[data-mode="up"] .md-up{display:inline}[data-mode="up"] .md-dim-up{opacity:.28}[data-mode="503"] .md-503{display:inline}[data-mode="503"] .md-dim-503{opacity:.28}</style>
+</head>
+<body data-page="how">
+<a class="skip" href="#main">Skip to content</a>
+<header class="hd"><div class="wrap">
+<a class="brand" href="index.html">AI PLATFORM MESH</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+<ul class="nav" id="nav"><li><a href="index.html">Home</a></li><li><a href="how.html" aria-current="page">How it works</a></li><li><a href="evidence.html">Evidence</a></li><li><a href="app.html">Console</a></li><li><a href="deck.html">Deck</a></li><li><a href="test.html">Test</a></li></ul>
+</div></header>
+<main id="main">
+<section class="band"><div class="wrap">
+<p class="eyebrow">HOW IT WORKS</p>
+<h1>One request, <em>five hops.</em></h1>
+<p class="lead">This follows one request through execute_pipeline_stream, in the order the code runs it.</p>
+<figure class="fig" style="margin:28px 0 0">
+<div role="img" aria-label="Hop ladder: gateway, firewall, router with spare, cited answers, clinical review, learning loop">
+<ol class="steps">
+<li><span class="n">0</span><div><h3>Gateway</h3><p>An API key or an HS256 JWT names the tenant. A 60-second sliding window enforces that tenant’s rate limit. A W3C traceparent starts the trace.</p><p class="src">auth.py:43-77 · tracing.py</p></div></li>
+<li><span class="n">1</span><div><h3>Firewall</h3><p>A 400 or 403, or a block decision header, ends the request with a 403. No later hop is called.</p><p class="src">orchestrator.py:262-400</p></div></li>
+<li class="focus"><span class="n">2</span><div><h3>Router and spare</h3><p>The router calls the primary upstream. When chaos mode marks the primary as 503, the router serves from the spare; a counter delta records the failover.</p><p class="src">orchestrator.py:406-512</p></div></li>
+<li><span class="n">3</span><div><h3>Cited answers</h3><p>For rag and clinical workflows, the top 5 passages are retrieved and every answer carries citations, or the service abstains.</p><p class="src">orchestrator.py:141, :522-600</p></div></li>
+<li><span class="n">4</span><div><h3>Clinical review</h3><p>For the clinical workflow only, the case is redacted and queued for a person to sign. Hop 5, the learning loop, runs as a separate call.</p><p class="src">orchestrator.py:630-740, :834-1053</p></div></li>
+</ol></div>
+<figcaption class="figfoot"><span class="tb" data-tb="MSH-02" data-status="PROTOTYPE" data-w="420"></span><p class="cap">FIG. 2 — Hop ladder in code order. Rust: hop 2, the router and its spare.</p></figcaption>
+</figure>
+<div class="callout"><h3>What this repo does and does not hold</h3>
+<p>This repo is the control plane: order, auth, tracing, metrics and the chaos switch. The firewall rules, retrieval, review queue and preference training run in five sibling services that are not here. The receipt records their answers; it cannot be re-run from this repo alone.</p>
+<p class="src">README.md:37 · orchestrator.py:265, :409, :533</p></div>
+</div></section>
+</main>
+<footer class="ft"><div class="wrap">
+<div><p class="eyebrow">AI PLATFORM MESH</p><p style="margin:8px 0 0;max-width:52ch">Prototype built from the ai-platform-mesh repository text, code and receipts only. Clinical content is synthetic. The console talks to this server only.</p></div>
+<nav aria-label="Footer"><ul><li><a href="index.html">Home</a></li><li><a href="how.html" aria-current="page">How it works</a></li><li><a href="evidence.html">Evidence</a></li><li><a href="app.html">Console</a></li><li><a href="deck.html">Deck</a></li><li><a href="test.html">Test</a></li></ul></nav>
+</div></footer>
+<div class="proto-tag" aria-hidden="true">prototype · v2</div>
+<script src="kit/s2s-kit.js"></script>
+<script src="data.js"></script>
+<script src="p.js"></script>
+</body>
+</html>

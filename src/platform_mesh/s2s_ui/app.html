@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Console · Mesh</title>
+<meta name="claude:search" content="Clickable prototype of AI Platform Mesh, a five-hop AI control plane, drawn as a 2.5D isometric scale model on warm paper. Toggle a primary upstream outage, replay recorded traces in a console, check every number against its source line, flip a five-slide deck and run five test tasks. Engineering drawing, technical explainer.">
+<meta name="proto-page" content="app">
+<link rel="stylesheet" href="kit/s2s-tokens.css">
+<link rel="stylesheet" href="kit/site.css">
+<link rel="stylesheet" href="p.css">
+<style>[data-mode="up"] .md-up{display:inline}[data-mode="up"] .md-dim-up{opacity:.28}[data-mode="503"] .md-503{display:inline}[data-mode="503"] .md-dim-503{opacity:.28}</style>
+</head>
+<body data-page="app">
+<a class="skip" href="#main">Skip to content</a>
+<header class="hd"><div class="wrap">
+<a class="brand" href="index.html">AI PLATFORM MESH</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+<ul class="nav" id="nav"><li><a href="index.html">Home</a></li><li><a href="how.html">How it works</a></li><li><a href="evidence.html">Evidence</a></li><li><a href="app.html" aria-current="page">Console</a></li><li><a href="deck.html">Deck</a></li><li><a href="test.html">Test</a></li></ul>
+</div></header>
+<main id="main">
+<section class="band"><div class="wrap" id="console" data-state="empty">
+<p class="eyebrow">CONSOLE · TRACE REPLAY</p>
+<h1>Pick a request. <em>Watch it hop.</em></h1>
+<p class="lead">Run trace calls this server: POST /v1/mesh/chaos/upstream, then POST /v1/mesh/execute. The hop services must be running for a trace to finish; if they are not, you get the error state.</p>
+<div class="statebar" role="group" aria-label="Preview a state"><span class="lbl">PREVIEW STATE</span>
+<button class="chip" type="button" data-showstate="empty">Empty</button><button class="chip" type="button" data-showstate="loading">Loading</button><button class="chip" type="button" data-showstate="error">Error</button><button class="chip" type="button" data-showstate="populated">Populated</button></div>
+<div class="console-grid">
+<div class="panel"><h2>Run a trace</h2>
+<form id="runform" data-nothing-sent novalidate>
+<fieldset style="border:0;padding:0;margin:0"><legend class="mono" style="font:500 13px 'JetBrains Mono',monospace;margin-bottom:6px">Scenario (synthetic)</legend>
+<label class="checkrow"><input type="radio" name="sc" id="sc-grounded" value="grounded" aria-describedby="formerr"> Grounded question</label>
+<label class="checkrow"><input type="radio" name="sc" value="injection"> Injection attempt</label>
+<label class="checkrow"><input type="radio" name="sc" value="unanswerable"> Unanswerable question</label>
+<label class="checkrow"><input type="radio" name="sc" value="clinical"> Clinical case (synthetic)</label>
+</fieldset>
+<div class="field" style="margin:8px 0"><label for="key">API key (X-API-Key)</label><input type="text" id="key" name="key" autocomplete="off" placeholder="local development: mesh-key-alpha-dev"></div>
+<span class="err" id="formerr" role="alert"></span>
+<label class="checkrow"><input type="checkbox" name="f503" id="f503"> Primary upstream returns HTTP 503</label>
+<label class="checkrow"><input type="checkbox" id="simfail"> Simulate a gateway failure</label>
+<button class="cta" type="submit" style="margin-top:8px">Run trace</button>
+<p class="nothing">sends to this server only</p>
+</form></div>
+<div class="panel" aria-labelledby="resh"><h2 id="resh">Traces</h2>
+<p id="st-live" role="status" style="position:absolute;left:-9999px"></p>
+<div id="st-empty"><div class="empty-art"><div data-draw='{"part":"ghost","label":"No traces yet","a":64,"b":52,"h":36}'></div><p style="max-width:34ch;margin:0">No traces yet. Pick a scenario, then press Run trace.</p></div></div>
+<div id="st-loading" hidden aria-busy="true"><div class="skelrow"></div><div class="skelrow"></div><div class="skelrow" style="width:70%"></div><p class="nothing">LOADING · waiting for hop spans</p></div>
+<div id="st-error" hidden><div class="errbox" role="alert"><h3>No trace came back.</h3><p class="mono" id="errmsg" style="font-size:13px;color:#54493f;margin:0 0 6px"></p><p>The control plane answered with an error. If the hop services are not running it returns HTTP 500. Your choices are kept.</p><button class="cta" type="button" id="retry">Retry</button></div></div>
+<div id="st-populated" hidden><ol class="res" id="rows"></ol></div>
+</div></div></div></section>
+</main>
+<footer class="ft"><div class="wrap">
+<div><p class="eyebrow">AI PLATFORM MESH</p><p style="margin:8px 0 0;max-width:52ch">Prototype built from the ai-platform-mesh repository text, code and receipts only. Clinical content is synthetic. The console talks to this server only.</p></div>
+<nav aria-label="Footer"><ul><li><a href="index.html">Home</a></li><li><a href="how.html">How it works</a></li><li><a href="evidence.html">Evidence</a></li><li><a href="app.html" aria-current="page">Console</a></li><li><a href="deck.html">Deck</a></li><li><a href="test.html">Test</a></li></ul></nav>
+</div></footer>
+<div class="proto-tag" aria-hidden="true">prototype · v2</div>
+<script src="kit/s2s-kit.js"></script>
+<script src="data.js"></script>
+<script src="p.js"></script>
+</body>
+</html>
