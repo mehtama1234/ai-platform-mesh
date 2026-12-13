@@ -32,7 +32,7 @@
 <li class="focus"><span class="n">2</span><div><h3>Router and spare</h3><p>The router calls the primary upstream. When chaos mode marks the primary as 503, the router serves from the spare; a counter delta records the failover.</p><p class="src">orchestrator.py:406-512</p></div></li>
 <li><span class="n">3</span><div><h3>Cited answers</h3><p>For rag and clinical workflows, the top 5 passages are retrieved and every answer carries citations, or the service abstains.</p><p class="src">orchestrator.py:141, :522-600</p></div></li>
 <li><span class="n">4</span><div><h3>Clinical review</h3><p>For the clinical workflow only, the case is redacted and queued for a person to sign. Hop 5, the learning loop, runs as a separate call.</p><p class="src">orchestrator.py:630-740, :834-1053</p></div></li>
-<li><span class="n">6</span><div><h3>Semantic trust plane</h3><p>A governed answer screens the question at hop 1, then asks hop 3 and hop 6 at the same time. If both return an OKF hash and the two differ, the answer is DRIFT_BLOCKED.</p><p class="src">orchestrator.py:1499, :1561-1628 · api.py:978</p></div></li>
+<li><span class="n">6</span><div><h3>Semantic trust plane</h3><p>A governed answer screens the question at hop 1, then asks hop 3 and hop 6 at the same time. If both return an OKF hash and the two differ, the answer is DRIFT_BLOCKED.</p><p class="src">orchestrator.py:1499, :1561-1628 · api.py:1011</p></div></li>
 </ol></div>
 <figcaption class="figfoot"><span class="tb" data-tb="MSH-02" data-status="PROTOTYPE" data-w="420"></span><p class="cap">FIG. 2 — Hop ladder in code order. Rust: hop 2, the router and its spare.</p></figcaption>
 </figure>

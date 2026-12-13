@@ -47,7 +47,7 @@
 <p id="st-live" role="status" style="position:absolute;left:-9999px"></p>
 <div id="st-empty"><div class="empty-art"><div data-draw='{"part":"ghost","label":"No traces yet","a":64,"b":52,"h":36}'></div><p style="max-width:34ch;margin:0">No traces yet. Pick a scenario, then press Run trace.</p></div></div>
 <div id="st-loading" hidden aria-busy="true"><div class="skelrow"></div><div class="skelrow"></div><div class="skelrow" style="width:70%"></div><p class="nothing">LOADING · waiting for hop spans</p></div>
-<div id="st-error" hidden><div class="errbox" role="alert"><h3>No trace came back.</h3><p class="mono" id="errmsg" style="font-size:13px;color:#54493f;margin:0 0 6px"></p><p>The control plane answered with an error. If the hop services are not running it returns HTTP 500. Your choices are kept.</p><button class="cta" type="button" id="retry">Retry</button></div></div>
+<div id="st-error" hidden><div class="errbox" role="alert"><h3>No trace came back.</h3><p class="mono" id="errmsg" style="font-size:13px;color:#54493f;margin:0 0 6px"></p><p>The control plane answered with an error. If a hop service cannot be reached it returns HTTP 503 and names the service. Your choices are kept.</p><button class="cta" type="button" id="retry">Retry</button></div></div>
 <div id="st-populated" hidden><ol class="res" id="rows"></ol></div>
 </div></div></div></section>
 </main>

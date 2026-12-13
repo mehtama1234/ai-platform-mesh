@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -19,6 +18,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from platform_mesh import __version__
@@ -417,9 +417,42 @@ def create_app(
     app = FastAPI(
         title="AI Platform Mesh",
         version=__version__,
-        description="Multi-tenant 5-hop AI control plane with W3C tracing and Prometheus SLO metrics.",
+        description="Multi-tenant 6-hop AI control plane with W3C tracing and Prometheus SLO metrics.",
         lifespan=lifespan,
     )
+
+    hop_services = {
+        cfg.trustplane_url: "trustplane-firewall",
+        cfg.inferlens_url: "inferlens-bench",
+        cfg.vericite_url: "vericite-rag",
+        cfg.clinical_url: "clinical-audit-workbench",
+        cfg.dataforge_url: "dataforge-align",
+        cfg.semantic_url: "semantic-trust-plane",
+    }
+
+    @app.exception_handler(httpx.HTTPError)
+    async def upstream_unavailable(request: Any, exc: httpx.HTTPError) -> JSONResponse:
+        """A hop service that cannot be reached is an upstream failure, not an internal error."""
+        try:
+            failed_url = str(exc.request.url)
+        except RuntimeError:  # an httpx error raised without a request attached
+            failed_url = ""
+        service = next((name for base, name in hop_services.items() if base and failed_url.startswith(base)), "unknown")
+        unreachable = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+        status = 503 if unreachable else 502
+        return JSONResponse(
+            status_code=status,
+            content={
+                "error": "upstream_unavailable" if unreachable else "upstream_error",
+                "service": service,
+                "detail": (
+                    f"Hop service '{service}' could not be reached after retries."
+                    if unreachable
+                    else f"Hop service '{service}' failed: {type(exc).__name__}."
+                ),
+            },
+        )
+
     app.state.config = cfg
     app.state.metrics = metrics
     app.state.store = store
