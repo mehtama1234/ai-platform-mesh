@@ -49,7 +49,7 @@ def default_tenants() -> dict[str, TenantPolicy]:
 
 @dataclass
 class MeshConfig:
-    """Runtime settings for the 5-hop platform mesh."""
+    """Runtime settings for the 6-hop platform mesh."""
 
     trustplane_url: str = "http://127.0.0.1:8001"
     inferlens_url: str = "http://127.0.0.1:8002"

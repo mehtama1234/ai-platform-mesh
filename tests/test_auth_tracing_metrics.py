@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 from fastapi import HTTPException
@@ -83,7 +82,9 @@ def test_workflow_authorization_enforces_403() -> None:
 
 def test_per_tenant_sliding_window_rate_limiter() -> None:
     limiter = SlidingWindowRateLimiter(window_seconds=60.0)
-    t0 = time.monotonic()
+    # A fixed clock: with t0 = time.monotonic(), (t0 + 61) - 60 can round below t0 + 1, so the
+    # boundary entry sometimes survived and the last check flaked. Integers are exact.
+    t0 = 1_000.0
     assert limiter.check_and_record("t-alpha", 2, now=t0) == (True, 1)
     assert limiter.check_and_record("t-alpha", 2, now=t0 + 1) == (True, 0)
     assert limiter.check_and_record("t-alpha", 2, now=t0 + 2) == (False, 0)
