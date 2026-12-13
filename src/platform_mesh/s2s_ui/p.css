@@ -187,3 +187,5 @@ body{min-width:0}
 .deck-shell.fs{position:fixed;inset:0;z-index:100;display:flex;flex-direction:column;justify-content:center;background:#0f0b09}
 .deck-shell.fs .slidetext{display:none}
 .deck-shell.fs.rot .deck-inner{position:absolute;left:0;top:0;width:100vh;height:100vw;display:flex;flex-direction:column;justify-content:center;transform-origin:top left;transform:translateX(100vw) rotate(90deg)}
+
+.catch.fixed li,.catch.fixed li:first-child{border-left:4px dashed #8f7d69}
