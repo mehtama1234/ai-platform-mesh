@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import os
 import secrets
+import sys
 import time
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,6 +22,32 @@ from platform_mesh.config import MeshConfig
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.storage import REVIEW_ROLES_BY_ID, MeshStore
 from platform_mesh.tracing import StructuredJsonLogger, TraceContext, parse_or_create_trace
+
+
+def _resolve_semantic_trust_plane_repo() -> Path | None:
+    candidates: list[Path] = []
+    env_repo = os.getenv("SEMANTIC_TRUST_PLANE_REPO")
+    if env_repo:
+        candidates.append(Path(env_repo).resolve())
+    here = Path(__file__).resolve()
+    candidates.extend(
+        [
+            here.parents[3] / "semantic-trust-plane",
+            here.parents[2] / "semantic-trust-plane",
+            Path.cwd().resolve() / "semantic-trust-plane",
+            Path.cwd().resolve().parent / "semantic-trust-plane",
+        ]
+    )
+    for cand in candidates:
+        if (cand / "src" / "semantic_trust_plane").is_dir():
+            src_dir = str(cand / "src")
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            return cand.resolve()
+    return None
+
+
+_STP_REPO_ROOT = _resolve_semantic_trust_plane_repo()
 
 _MOCK_PREFIX = "Received sanitized prompt: "
 
@@ -143,6 +174,71 @@ class MeshOrchestrator:
             "firewall_mode": "enforce",
             "clinical_escalate_red_flags": True,
         }
+        self._stp_repo: Path | None = _STP_REPO_ROOT or _resolve_semantic_trust_plane_repo()
+        self._semantic_ledger: Any | None = None
+        self._federated_engine: Any | None = None
+        self._action_connector: Any | None = None
+        self._action_manager: Any | None = None
+        self._ed25519_key_pair: Any | None = None
+
+    def _get_semantic_ledger(self) -> Any:
+        if self._semantic_ledger is None:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.ledger import ReceiptLedger
+
+            self._semantic_ledger = ReceiptLedger()
+        return self._semantic_ledger
+
+    @property
+    def semantic_ledger(self) -> Any:
+        return self._get_semantic_ledger()
+
+    def _get_ed25519_key_pair(self) -> Any:
+        if self._ed25519_key_pair is None:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.crypto_provenance import Ed25519KeyPair
+
+            self._ed25519_key_pair = Ed25519KeyPair.generate(key_id="ai-platform-mesh-hop6")
+        return self._ed25519_key_pair
+
+    def _get_federated_engine(self) -> Any:
+        if self._federated_engine is None:
+            repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+            if repo is None:
+                raise RuntimeError("semantic-trust-plane repository not found for local federated fallback.")
+            from semantic_trust_plane.federated import FederatedTrustEngine
+
+            self._federated_engine = FederatedTrustEngine(repo, ledger=self._get_semantic_ledger())
+        return self._federated_engine
+
+    def _get_action_connector(self) -> Any:
+        if self._action_connector is None:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.action_contracts import InMemoryActionTargetConnector
+
+            self._action_connector = InMemoryActionTargetConnector()
+        return self._action_connector
+
+    @property
+    def action_connector(self) -> Any:
+        return self._get_action_connector()
+
+    def seed_action_state(self, target_system: str, resource_id: str, state: dict[str, Any]) -> None:
+        self._get_action_connector().seed_state(target_system, resource_id, state)
+
+    def _get_action_manager(self) -> Any:
+        if self._action_manager is None:
+            repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+            if repo is None:
+                raise RuntimeError("semantic-trust-plane repository not found for local action contracts.")
+            from semantic_trust_plane.action_contracts import ActionContractManager
+
+            self._action_manager = ActionContractManager(
+                repo,
+                self._get_semantic_ledger(),
+                self._get_action_connector(),
+            )
+        return self._action_manager
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -1604,18 +1700,113 @@ class MeshOrchestrator:
         rag_body = rag_resp.json()
         sem_body = sem_resp.json()
 
-        # Verify zero-split-brain: if RAG returned an OKF doc hash, it must match Semantic Trust Plane's okf_sha256
+        # Verify zero-split-brain:
+        # 1. If both rag_okf_sha and sem_okf_sha are present, they must match.
+        # 2. If sem_okf_sha is present and RAG cites any `concept.*` doc, its okf_sha256 must be present and match sem_okf_sha.
+        # 3. Preserve backwards compatibility for non-OKF RAG queries (no rag_okf_sha and no concept.* citations).
         rag_okf_sha = rag_body.get("okf_sha256")
         sem_okf_sha = sem_body.get("okf_sha256")
-        split_brain_checked = bool(rag_okf_sha and sem_okf_sha)
-        zero_split_brain = (rag_okf_sha == sem_okf_sha) if split_brain_checked else True
+
+        def _is_okf_cited_item(obj: dict[str, Any]) -> bool:
+            prov = obj.get("provenance") if isinstance(obj.get("provenance"), dict) else {}
+            tokens = [
+                str(obj.get("concept_id") or ""),
+                str(obj.get("doc_id") or ""),
+                str(obj.get("source") or ""),
+                str(obj.get("source_path") or ""),
+                str(obj.get("title") or ""),
+                str(prov.get("concept_id") or ""),
+                str(prov.get("doc_id") or ""),
+                str(prov.get("source") or ""),
+                str(prov.get("source_path") or ""),
+                str(prov.get("title") or ""),
+            ]
+            return any(
+                tok.startswith("concept.") or "concept." in tok or tok.startswith("okf/")
+                for tok in tokens
+            )
+
+        cited_okf_items: list[dict[str, Any]] = []
+        for container_key in ("claims", "citations", "documents", "sources"):
+            items = rag_body.get(container_key) or []
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if _is_okf_cited_item(item):
+                    cited_okf_items.append(item)
+                nested_cits = item.get("citations") or []
+                if isinstance(nested_cits, list):
+                    for sub in nested_cits:
+                        if isinstance(sub, dict) and _is_okf_cited_item(sub):
+                            cited_okf_items.append(sub)
+
+        zero_split_brain = True
+        split_brain_reason: str | None = None
+        if sem_okf_sha:
+            if rag_okf_sha and str(rag_okf_sha) != str(sem_okf_sha):
+                zero_split_brain = False
+                split_brain_reason = (
+                    f"OKF SHA-256 mismatch between VeriCite RAG ({rag_okf_sha}) "
+                    f"and Semantic Trust Plane ({sem_okf_sha})."
+                )
+            elif cited_okf_items:
+                for item in cited_okf_items:
+                    prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+                    item_sha = (
+                        item.get("okf_sha256")
+                        or item.get("doc_sha256")
+                        or item.get("sha256")
+                        or prov.get("okf_sha256")
+                        or prov.get("doc_sha256")
+                        or prov.get("sha256")
+                        or rag_okf_sha
+                    )
+                    if not item_sha:
+                        zero_split_brain = False
+                        split_brain_reason = (
+                            "Cited concept.* document in VeriCite RAG is missing okf_sha256 "
+                            "while Semantic Trust Plane okf_sha256 is present."
+                        )
+                        break
+                    if str(item_sha) != str(sem_okf_sha):
+                        zero_split_brain = False
+                        split_brain_reason = (
+                            f"Cited concept.* document okf_sha256 ({item_sha}) "
+                            f"does not match Semantic Trust Plane ({sem_okf_sha})."
+                        )
+                        break
 
         final_status = sem_body.get("status", "UNKNOWN")
         if not zero_split_brain:
             final_status = "DRIFT_BLOCKED"
 
+        # Compute Merkle root + Ed25519 provenance over governed answer
+        from semantic_trust_plane.crypto_provenance import canonical_json_bytes, sha256_hex
+
+        rag_leaf = sha256_hex(canonical_json_bytes(rag_body))
+        sem_leaf = sha256_hex(canonical_json_bytes(sem_body))
+        merkle_root = sha256_hex((rag_leaf + sem_leaf).encode("utf-8"))
+
+        kp = self._get_ed25519_key_pair()
+        provenance_bytes = canonical_json_bytes(
+            {
+                "trace_id": trace.trace_id,
+                "question": question,
+                "status": final_status,
+                "zero_split_brain": zero_split_brain,
+                "okf_sha256_rag": rag_okf_sha,
+                "okf_sha256_semantic": sem_okf_sha,
+                "merkle_root": merkle_root,
+            }
+        )
+        ed_sig_b64 = base64.b64encode(kp.sign(provenance_bytes)).decode("ascii")
+        ed_pub_b64 = base64.b64encode(kp.public_key).decode("ascii")
+        signed_payload_sha256 = sha256_hex(provenance_bytes)
+
         self.metrics.record_audit_event(auth.tenant_id, f"governed_answer_{str(final_status).lower()}")
-        return 200, {
+        result_payload: dict[str, Any] = {
             "status": final_status,
             "mesh_tenant_id": auth.tenant_id,
             "trace_id": trace.trace_id,
@@ -1623,6 +1814,345 @@ class MeshOrchestrator:
             "zero_split_brain": zero_split_brain,
             "okf_sha256_rag": rag_okf_sha,
             "okf_sha256_semantic": sem_okf_sha,
+            "merkle_root": merkle_root,
+            "ed25519_signature": ed_sig_b64,
+            "ed25519_public_key": ed_pub_b64,
+            "provenance": {
+                "schema": "semantic-trust-plane.provenance.v1",
+                "merkle_root": merkle_root,
+                "ed25519": {
+                    "key_id": kp.key_id,
+                    "public_key_b64": ed_pub_b64,
+                    "signature_b64": ed_sig_b64,
+                    "signed_payload_sha256": signed_payload_sha256,
+                },
+            },
             "policy_explanation": rag_body,
             "semantic_result": sem_body,
+        }
+        if split_brain_reason is not None:
+            result_payload["split_brain_reason"] = split_brain_reason
+        return 200, result_payload
+
+    async def run_federated_query(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute a federated cross-domain semantic query via Hop 6 HTTP or local FederatedTrustEngine fallback."""
+        t0 = time.perf_counter()
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/federated/query",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=payload,
+            )
+            if resp.status_code < 500 and resp.status_code not in (404, 501):
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                body = resp.json()
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_federated_{str(body.get('status', 'unknown')).lower()}",
+                )
+                return resp.status_code, {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "remote",
+                }
+        except httpx.HTTPError:
+            pass
+
+        from semantic_trust_plane.models import (
+            FederatedQueryRequest,
+            FederatedSubQuery,
+            Principal,
+        )
+
+        sub_queries_raw = payload.get("sub_queries") or []
+        sub_queries = tuple(
+            FederatedSubQuery(
+                concept_id=str(sq["concept_id"]),
+                dialect=str(sq.get("dialect", "postgres")),
+                group_by=tuple(str(g) for g in (sq.get("group_by") or ())),
+                filters={str(k): str(v) for k, v in (sq.get("filters") or {}).items()},
+                requested_fields=tuple(str(f) for f in (sq.get("requested_fields") or ())),
+                requested_epistemic_label=sq.get("requested_epistemic_label"),
+                alias=sq.get("alias"),
+            )
+            for sq in sub_queries_raw
+        )
+        req = FederatedQueryRequest(
+            principal=Principal(
+                user_id=str(payload.get("user_id", "mesh-user")),
+                role=str(payload.get("role", "executive")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+            ),
+            sub_queries=sub_queries,
+            join_keys=tuple(str(k) for k in (payload.get("join_keys") or ("org_id",))),
+            join_type="LEFT" if str(payload.get("join_type", "INNER")).upper() == "LEFT" else "INNER",
+            traceparent=trace.traceparent,
+        )
+        decision = self._get_federated_engine().execute(req)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        body = asdict(decision)
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_federated_{str(decision.status).lower()}",
+        )
+        return 200, {
+            **body,
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "hop_latency_ms": latency_ms,
+            "mode": "local_fallback",
+        }
+
+    @staticmethod
+    def _map_action_exception(exc: Exception) -> tuple[int, dict[str, Any]]:
+        msg = str(exc)
+        if isinstance(exc, KeyError):
+            return 404, {"detail": msg}
+        if isinstance(exc, PermissionError):
+            if any(tok in msg for tok in ("DRIFT_BLOCKED", "BLOCKED_QUORUM", "BLOCKED_PRECONDITION")):
+                return 409, {"detail": msg}
+            return 403, {"detail": msg}
+        if isinstance(exc, ValueError):
+            low = msg.lower()
+            if any(tok in low for tok in ("status", "terminal", "duplicate", "rollback_token")):
+                return 409, {"detail": msg}
+            return 400, {"detail": msg}
+        return 500, {"detail": msg}
+
+    async def draft_semantic_action(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/actions/draft",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=payload,
+            )
+            if resp.status_code < 500 and resp.status_code not in (404, 501):
+                body = resp.json()
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_action_draft")
+                return resp.status_code, {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "remote",
+                }
+        except httpx.HTTPError:
+            pass
+
+        from semantic_trust_plane.models import Principal
+
+        mgr = self._get_action_manager()
+        if payload.get("initial_state") is not None:
+            self.seed_action_state(
+                str(payload["target_system"]),
+                str(payload["target_resource_id"]),
+                dict(payload["initial_state"]),
+            )
+        try:
+            contract = mgr.draft(
+                principal=Principal(
+                    user_id=str(payload.get("user_id", "mesh-user")),
+                    role=str(payload.get("role", "supply_chain_ops")),
+                    org_id=str(payload.get("org_id", "org-us")),
+                    allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                ),
+                concept_id=str(payload["concept_id"]),
+                action_type=str(payload["action_type"]),
+                target_system=str(payload["target_system"]),
+                target_resource_id=str(payload["target_resource_id"]),
+                read_receipt_hash=str(payload["read_receipt_hash"]),
+                proposed_changes=payload.get("proposed_changes"),
+                action_params=payload.get("action_params"),
+                preconditions=payload.get("preconditions"),
+                required_quorum=int(payload.get("required_quorum", 2)),
+                required_roles=tuple(str(r) for r in (payload.get("required_roles") or ())),
+                rationale=str(payload.get("rationale", "")),
+                read_context=payload.get("read_context"),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_action_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_action_draft")
+        return 200, {
+            **contract.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": "local_fallback",
+        }
+
+    async def sign_semantic_action(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        contract_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/actions/{contract_id}/sign",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=payload,
+            )
+            if resp.status_code < 500 and resp.status_code not in (404, 501):
+                body = resp.json()
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_action_sign")
+                return resp.status_code, {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "remote",
+                }
+        except httpx.HTTPError:
+            pass
+
+        mgr = self._get_action_manager()
+        try:
+            contract = mgr.sign(
+                contract_id,
+                signer_id=str(payload["signer_id"]),
+                signer_role=str(payload["signer_role"]),
+                org_id=str(payload.get("org_id", "org-us")),
+                approve=bool(payload.get("approve", True)),
+                meaning=str(payload["meaning"]),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_action_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_action_sign")
+        return 200, {
+            **contract.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": "local_fallback",
+        }
+
+    async def execute_semantic_action(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        contract_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        req_body = dict(payload or {})
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/actions/{contract_id}/execute",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=req_body,
+            )
+            if resp.status_code < 500 and resp.status_code not in (404, 501):
+                body = resp.json()
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_action_execute")
+                return resp.status_code, {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "remote",
+                }
+        except httpx.HTTPError:
+            pass
+
+        mgr = self._get_action_manager()
+        try:
+            contract = mgr.execute(
+                contract_id,
+                executed_by=str(req_body.get("executed_by", "mesh-operator")),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_action_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_action_execute")
+        return 200, {
+            **contract.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": "local_fallback",
+        }
+
+    async def rollback_semantic_action(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        contract_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/actions/{contract_id}/rollback",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=payload,
+            )
+            if resp.status_code < 500 and resp.status_code not in (404, 501):
+                body = resp.json()
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_action_rollback")
+                return resp.status_code, {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "remote",
+                }
+        except httpx.HTTPError:
+            pass
+
+        mgr = self._get_action_manager()
+        try:
+            contract = mgr.rollback(
+                contract_id,
+                rollback_token=str(payload["rollback_token"]),
+                actor_id=str(payload["actor_id"]),
+                actor_role=str(payload.get("actor_role", "executive")),
+                reason=str(payload.get("reason", "")),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_action_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_action_rollback")
+        return 200, {
+            **contract.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": "local_fallback",
         }

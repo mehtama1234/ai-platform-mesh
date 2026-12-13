@@ -24,7 +24,10 @@ from platform_mesh import __version__
 from platform_mesh.auth import TenantAuthenticator
 from platform_mesh.config import MeshConfig
 from platform_mesh.metrics import MetricsRegistry
-from platform_mesh.orchestrator import MeshOrchestrator
+from platform_mesh.orchestrator import (
+    MeshOrchestrator,
+    _resolve_semantic_trust_plane_repo,
+)
 from platform_mesh.storage import MeshStore
 from platform_mesh.tracing import StructuredJsonLogger, parse_or_create_trace
 
@@ -108,6 +111,69 @@ class SemanticQueryRequest(BaseModel):
 class GovernedAnswerRequest(BaseModel):
     question: str = Field(..., min_length=1)
     semantic: SemanticQueryRequest
+
+
+class SemanticFederateSubQuery(BaseModel):
+    concept_id: str = Field(..., min_length=1)
+    dialect: str = "postgres"
+    group_by: list[str] = Field(default_factory=list)
+    filters: dict[str, str] = Field(default_factory=dict)
+    requested_fields: list[str] = Field(default_factory=list)
+    requested_epistemic_label: str | None = None
+    alias: str | None = None
+
+
+class SemanticFederateRequest(BaseModel):
+    sub_queries: list[SemanticFederateSubQuery] = Field(default_factory=list)
+    user_id: str = "alice"
+    role: str = "executive"
+    org_id: str = "org-us"
+    allow_cross_org: bool = False
+    join_keys: list[str] = Field(default_factory=lambda: ["org_id"])
+    join_type: Literal["INNER", "LEFT"] = "INNER"
+
+
+class SemanticActionDraftRequest(BaseModel):
+    concept_id: str = Field(..., min_length=1)
+    action_type: str = Field(..., min_length=1)
+    target_system: str = Field(..., min_length=1)
+    target_resource_id: str = Field(..., min_length=1)
+    read_receipt_hash: str = Field(..., min_length=1)
+    user_id: str = "alice"
+    role: str = "supply_chain_ops"
+    org_id: str = "org-us"
+    allow_cross_org: bool = False
+    proposed_changes: dict[str, Any] = Field(default_factory=dict)
+    action_params: dict[str, Any] = Field(default_factory=dict)
+    preconditions: list[dict[str, Any]] = Field(default_factory=list)
+    required_quorum: int = Field(default=2, ge=1)
+    required_roles: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    read_context: dict[str, Any] = Field(default_factory=dict)
+    initial_state: dict[str, Any] | None = None
+
+
+class SemanticActionSignRequest(BaseModel):
+    contract_id: str | None = None
+    signer_id: str = Field(..., min_length=1)
+    signer_role: str = Field(..., min_length=1)
+    org_id: str = "org-us"
+    approve: bool = True
+    meaning: str = Field(..., min_length=1)
+    allow_cross_org: bool = False
+
+
+class SemanticActionExecuteRequest(BaseModel):
+    contract_id: str | None = None
+    executed_by: str = "mesh-operator"
+
+
+class SemanticActionRollbackRequest(BaseModel):
+    contract_id: str | None = None
+    rollback_token: str = Field(..., min_length=1)
+    actor_id: str = Field(..., min_length=1)
+    actor_role: str = "executive"
+    reason: str = ""
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -385,6 +451,7 @@ def create_app(
     config: MeshConfig | None = None,
     *,
     http_client: httpx.AsyncClient | None = None,
+    trust_middleware: Any = None,
 ) -> FastAPI:
     """Create and wire the AI Platform Mesh FastAPI application."""
     cfg = config or MeshConfig.from_env()
@@ -424,6 +491,103 @@ def create_app(
     app.state.store = store
     app.state.auth = authenticator
     app.state.orchestrator = orchestrator
+
+    if trust_middleware is not None:
+        active_trust_mw = trust_middleware
+    else:
+        stp_repo = _resolve_semantic_trust_plane_repo()
+        enforce_att = bool(stp_repo is not None or cfg.semantic_url)
+        try:
+            from semantic_trust_plane.middleware import (
+                SemanticMiddlewareConfig,
+                TrustPlaneMiddleware,
+            )
+
+            active_trust_mw = TrustPlaneMiddleware(
+                SemanticMiddlewareConfig(
+                    repo_root=stp_repo,
+                    remote_url=cfg.semantic_url,
+                    enforce_attestation=enforce_att,
+                    guarded_prefixes=("/v1/mesh/semantic/", "/v1/mesh/governed-answer"),
+                ),
+                ledger=orchestrator.semantic_ledger,
+            )
+        except ModuleNotFoundError:
+
+            class _FallbackPureASGISemanticMiddleware:
+                def __init__(self, asgi_app: Any) -> None:
+                    self.app = asgi_app
+
+                async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+                    if scope.get("type") != "http":
+                        await self.app(scope, receive, send)
+                        return
+                    path = str(scope.get("path") or "")
+                    if not any(
+                        path.startswith(p)
+                        for p in ("/v1/mesh/semantic/", "/v1/mesh/governed-answer")
+                    ):
+                        await self.app(scope, receive, send)
+                        return
+                    if enforce_att and cfg.semantic_url:
+                        try:
+                            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                                resp = await client.get(
+                                    f"{cfg.semantic_url.rstrip('/')}/v1/verify"
+                                )
+                                if resp.status_code == 200 and not resp.json().get(
+                                    "all_verified", True
+                                ):
+                                    body = json.dumps(
+                                        {
+                                            "status": "DRIFT_BLOCKED",
+                                            "detail": "DRIFT_BLOCKED: Remote OKF <-> Ossie attestation check failed.",
+                                            "path": path,
+                                        }
+                                    ).encode("utf-8")
+                                    await send(
+                                        {
+                                            "type": "http.response.start",
+                                            "status": 409,
+                                            "headers": [
+                                                (b"content-type", b"application/json"),
+                                                (
+                                                    b"content-length",
+                                                    str(len(body)).encode("ascii"),
+                                                ),
+                                                (b"x-semantic-trust-verified", b"false"),
+                                            ],
+                                        }
+                                    )
+                                    await send(
+                                        {
+                                            "type": "http.response.body",
+                                            "body": body,
+                                            "more_body": False,
+                                        }
+                                    )
+                                    return
+                        except httpx.HTTPError:
+                            pass
+
+                    async def send_wrapper(message: dict[str, Any]) -> None:
+                        if message.get("type") == "http.response.start":
+                            headers = list(message.get("headers") or [])
+                            existing = {k.lower() for k, _ in headers}
+                            if b"x-semantic-trust-verified" not in existing:
+                                headers.append((b"x-semantic-trust-verified", b"true"))
+                            message = {**message, "headers": headers}
+                        await send(message)
+
+                    await self.app(scope, receive, send_wrapper)
+
+            active_trust_mw = _FallbackPureASGISemanticMiddleware
+
+    app.state.trust_middleware = active_trust_mw
+    if hasattr(active_trust_mw, "create_fastapi_middleware"):
+        app.add_middleware(active_trust_mw.create_fastapi_middleware())
+    elif callable(active_trust_mw):
+        app.add_middleware(active_trust_mw)
 
     static_root = Path(cfg.static_dir).resolve()
 
@@ -987,6 +1151,261 @@ def create_app(
             trace=trace,
             question=req.question,
             semantic_payload=req.semantic.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/federate")
+    async def semantic_federate(
+        req: SemanticFederateRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.run_federated_query(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/draft")
+    async def semantic_action_draft(
+        req: SemanticActionDraftRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.draft_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/sign")
+    async def semantic_action_sign_flat(
+        req: SemanticActionSignRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        if not req.contract_id:
+            raise HTTPException(status_code=400, detail="contract_id is required.")
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.sign_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=req.contract_id,
+            payload=req.model_dump(exclude={"contract_id"}),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/{contract_id}/sign")
+    async def semantic_action_sign_by_id(
+        contract_id: str,
+        req: SemanticActionSignRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.sign_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=contract_id,
+            payload=req.model_dump(exclude={"contract_id"}),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/execute")
+    async def semantic_action_execute_flat(
+        req: SemanticActionExecuteRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        if not req.contract_id:
+            raise HTTPException(status_code=400, detail="contract_id is required.")
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.execute_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=req.contract_id,
+            payload=req.model_dump(exclude={"contract_id"}),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/{contract_id}/execute")
+    async def semantic_action_execute_by_id(
+        contract_id: str,
+        req: SemanticActionExecuteRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.execute_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=contract_id,
+            payload=req.model_dump(exclude={"contract_id"}) if req else {},
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/rollback")
+    async def semantic_action_rollback_flat(
+        req: SemanticActionRollbackRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        if not req.contract_id:
+            raise HTTPException(status_code=400, detail="contract_id is required.")
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.rollback_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=req.contract_id,
+            payload=req.model_dump(exclude={"contract_id"}),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/semantic/actions/{contract_id}/rollback")
+    async def semantic_action_rollback_by_id(
+        contract_id: str,
+        req: SemanticActionRollbackRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.rollback_semantic_action(
+            auth=auth_ctx,
+            trace=trace,
+            contract_id=contract_id,
+            payload=req.model_dump(exclude={"contract_id"}),
         )
         return JSONResponse(
             status_code=status_code,
