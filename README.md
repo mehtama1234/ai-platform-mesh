@@ -4,7 +4,7 @@
 
 [Portfolio Hub](https://mehtama1234.github.io/ai-engineering-portfolio/) · [Flagship Showcase](https://mehtama1234.github.io/ai-engineering-portfolio/flagships.html) · [12-Slide Deck](https://mehtama1234.github.io/ai-engineering-portfolio/deck.html) · [1-Page Brief](https://mehtama1234.github.io/ai-engineering-portfolio/one-pager.html) · [Live Production Mesh](https://github.com/mehtama1234/ai-platform-mesh)
 
-Multi-tenant 5-hop AI control plane that connects five independent FastAPI services—**TrustPlane Firewall**, **InferLens Bench**, **VeriCite RAG**, **Clinical Audit Workbench**, and **DataForge Align**—into a single observable production pipeline with W3C `traceparent` propagation, HMAC-SHA256 JWT + API-key tenant isolation, Prometheus SLO instrumentation, Grafana dashboards, PostgreSQL/SQLite persistence, and a closed-loop clinician-override alignment flywheel.
+Multi-tenant 6-hop AI control plane that connects six independent FastAPI services—**TrustPlane Firewall**, **InferLens Bench**, **VeriCite RAG**, **Clinical Audit Workbench**, **DataForge Align**, and **Semantic Trust Plane**—into a single observable production pipeline with W3C `traceparent` propagation, HMAC-SHA256 JWT + API-key tenant isolation, Prometheus SLO instrumentation, Grafana dashboards, PostgreSQL/SQLite persistence, and a closed-loop clinician-override alignment flywheel.
 
 ## Architecture
 
@@ -34,7 +34,7 @@ Firewall       EWMA Router    Hybrid FTS5+Dense  HIPAA PHI Redact
 
 ## Measured Live 6-Service E2E & Chaos Receipt
 
-Verified locally via `scripts/chaos_load_test.py` (`mode: local_live_6service_mesh`), booting all 5 real sibling FastAPI apps, 2 OpenAI-compatible inference upstreams (primary + secondary), and `ai-platform-mesh` on real localhost TCP ports. Signed receipt stored in [reports/mesh_e2e_receipt.json](reports/mesh_e2e_receipt.json).
+Verified locally via `scripts/chaos_load_test.py` (`mode: local_live_6service_mesh`), booting all 5 real sibling FastAPI apps, 2 OpenAI-compatible inference upstreams (primary + secondary), and `ai-platform-mesh` on real localhost TCP ports. Receipt stored with an unkeyed SHA-256 (it detects edits but is not a signature) in [reports/mesh_e2e_receipt.json](reports/mesh_e2e_receipt.json).
 
 | Verification Gate | Measured Result |
 |---|---|
@@ -87,7 +87,7 @@ Verified via `scripts/verify_mesh_ui.py` against all 6 live services in headless
 | Playbook Automated Guards (`16 / 16` matrix) | `0` green hue violations, `0` text `< 14px`, `0` tap targets `< 44px`, `48px` desktop topbar (`0` wrapped links), `0` horizontal overflows, `0` console/page/external errors |
 | WCAG AA Contrast Ratio | Light: body `12.85:1`, heading `14.02:1`, muted `7.36:1` · Dark: body `15.45:1`, heading `12.68:1`, muted `7.55:1` |
 | Interactive Live E2E Flows (5/5) | Step 1 Before↔After Wipe + Plain↔Technical toggle; Step 2 Grounded RAG SSE (`GROUNDED` + W3C `traceparent`) + OWASP Injection (`BLOCKED_BY_FIREWALL`); Step 3 Chaos 503 Burst (`10 of 10` served, `0` dropped, `10` failovers) + Provenance Drawer; Step 4 Multi-Role Stamp (`0 of 3` → `1 of 3`, Proof chain intact) + DPO Flywheel SSE (`100%` cleaned win-rate + ledger hash) |
-| Signed Receipt SHA-256 | `37ca13fa15122229159bbda31b68d125fce412b90b643925853c0a4c96c016c2` |
+| Receipt SHA-256 (unkeyed) | `37ca13fa15122229159bbda31b68d125fce412b90b643925853c0a4c96c016c2` |
 
 ## Quickstart
 
@@ -103,7 +103,7 @@ platform-mesh serve --host 127.0.0.1 --port 8080
 # Run the live 6-service E2E + chaos failover + flywheel harness
 platform-mesh e2e --output reports/mesh_e2e_receipt.json
 
-# Verify the SHA-256 signed receipt
+# Recompute the receipt's unkeyed SHA-256 (not a signature)
 platform-mesh verify-receipt reports/mesh_e2e_receipt.json
 ```
 
@@ -157,6 +157,9 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `GET /v1/mesh/traces` & `/v1/mesh/traces/{trace_id}` | `X-API-Key` or `Bearer` JWT | List tenant-isolated traces or inspect full per-hop span breakdown for a single trace |
 | `GET /v1/mesh/metrics/summary` | Optional | Structured JSON summary of live Prometheus counters, hop p50/p95 latencies, policy, and recent traces |
 | `GET /metrics` | Public | Prometheus `text/plain; version=0.0.4` scrape endpoint |
+| `POST /v1/mesh/governed-answer` | `X-API-Key` or `Bearer` JWT | Hop 1 firewall screen, then Hop 3 and Hop 6 (Semantic Trust Plane) together; `DRIFT_BLOCKED` when their OKF hashes differ |
+| `POST /v1/mesh/semantic/query` · `GET /v1/mesh/semantic/verify` · `GET /v1/mesh/semantic/eval` | `X-API-Key` or `Bearer` JWT | Proxy to Hop 6, the Semantic Trust Plane |
+| `GET /s2s/` | Public | Static Sense-to-Silicon prototype UI (branch `s2s-ux`) |
 
 ## Prometheus SLO Alert Rules
 
