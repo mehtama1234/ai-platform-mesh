@@ -179,6 +179,7 @@ class MeshOrchestrator:
         self._federated_engine: Any | None = None
         self._action_connector: Any | None = None
         self._action_manager: Any | None = None
+        self._session_manager: Any | None = None
         self._ed25519_key_pair: Any | None = None
 
     def _get_semantic_ledger(self) -> Any:
@@ -2156,3 +2157,554 @@ class MeshOrchestrator:
             "traceparent": trace.traceparent,
             "mode": "local_fallback",
         }
+
+    # --- Hop 6: Governed Multi-Turn Agent Session Proxy ---
+
+    def _get_session_manager(self) -> Any:
+        if self._session_manager is None:
+            repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+            if repo is None:
+                raise RuntimeError(
+                    "semantic-trust-plane repository not found for local session runtime fallback."
+                )
+            from semantic_trust_plane.agent_runtime import SessionRuntimeManager
+            from semantic_trust_plane.engine import SemanticTrustEngine
+            from semantic_trust_plane.warehouse import init_warehouse
+
+            ledger = self._get_semantic_ledger()
+            engine = SemanticTrustEngine(
+                repo_root=repo,
+                warehouse_conn=init_warehouse(":memory:"),
+                ledger=ledger,
+            )
+            self._session_manager = SessionRuntimeManager(
+                engine=engine,
+                ledger=ledger,
+                signer=self._get_ed25519_key_pair(),
+            )
+        return self._session_manager
+
+    @staticmethod
+    def _safe_json(resp: httpx.Response) -> dict[str, Any]:
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+            return {"data": data}
+        except Exception:
+            return {"detail": resp.text}
+
+    @staticmethod
+    def _map_session_exception(exc: Exception) -> tuple[int, dict[str, Any]]:
+        msg = str(exc)
+        if isinstance(exc, KeyError):
+            return 404, {"detail": msg}
+        if isinstance(exc, PermissionError):
+            if "DRIFT_BLOCKED" in msg:
+                return 409, {"detail": msg}
+            return 403, {"detail": msg}
+        if isinstance(exc, ValueError):
+            low = msg.lower()
+            if any(tok in low for tok in ("terminal", "cannot transition", "conflict")):
+                return 409, {"detail": msg}
+            return 400, {"detail": msg}
+        return 500, {"detail": msg}
+
+    def _enrich_session_envelope(
+        self,
+        body: dict[str, Any],
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        mode: str,
+    ) -> dict[str, Any]:
+        return {
+            **body,
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": mode,
+        }
+
+    def _has_local_stp_fallback(self) -> bool:
+        return (self._stp_repo or _resolve_semantic_trust_plane_repo()) is not None
+
+    async def _proxy_session_request(
+        self,
+        method: str,
+        remote_path: str,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]] | None:
+        try:
+            resp = await self._request_with_retry(
+                method,
+                f"{self.config.semantic_url}{remote_path}",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=json_body,
+            )
+            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                return resp.status_code, self._enrich_session_envelope(
+                    self._safe_json(resp),
+                    auth=auth,
+                    trace=trace,
+                    mode="remote",
+                )
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+        return None
+
+    async def create_semantic_session(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "POST",
+            "/v1/sessions",
+            auth=auth,
+            trace=trace,
+            json_body=payload,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_session_create")
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            session = mgr.create_session(
+                user_id=str(payload.get("user_id", "alice")),
+                role=str(payload.get("role", "finance_analyst")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                purpose=str(payload.get("purpose", "analytics")),
+                attention_budget_max=int(payload.get("attention_budget_max", 5)),
+                max_proposals_per_turn=int(payload.get("max_proposals_per_turn", 2)),
+                preferences=dict(payload.get("preferences") or {}),
+                traceparent=trace.traceparent,
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_session_create")
+        return 200, self._enrich_session_envelope(
+            session.to_dict(),
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def list_semantic_sessions(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "GET",
+            "/v1/sessions",
+            auth=auth,
+            trace=trace,
+        )
+        if remote is not None:
+            return remote
+
+        mgr = self._get_session_manager()
+        sessions = mgr.list_sessions()
+        return 200, self._enrich_session_envelope(
+            {"count": len(sessions), "sessions": sessions},
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def get_semantic_session(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "GET",
+            f"/v1/sessions/{session_id}",
+            auth=auth,
+            trace=trace,
+        )
+        if remote is not None:
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            data = mgr.get_session(session_id)
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        return 200, self._enrich_session_envelope(
+            data,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def execute_semantic_session_turn(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        turn_payload = dict(payload)
+        raw_question = turn_payload.get("question")
+        if not (isinstance(raw_question, str) and raw_question.strip()):
+            raw_question = turn_payload.get("utterance")
+
+        fw_error: httpx.HTTPError | None = None
+        effective_question: str | None = None
+        if isinstance(raw_question, str) and raw_question.strip():
+            effective_question = raw_question
+            try:
+                fw_resp = await self._request_with_retry(
+                    "POST",
+                    f"{self.config.trustplane_url}/v1/chat/completions",
+                    headers=trace.propagation_headers(auth.tenant_id),
+                    json_body={
+                        "model": "gpt-4o-mini",
+                        "messages": [{"role": "user", "content": raw_question}],
+                    },
+                )
+                fw_decision = fw_resp.headers.get("X-TrustPlane-Decision") or (
+                    "block" if fw_resp.status_code in (400, 403) else "allow"
+                )
+                fw_body = self._safe_json(fw_resp)
+                if fw_resp.status_code in (400, 403) or fw_decision == "block":
+                    self.metrics.record_audit_event(
+                        auth.tenant_id, "session_turn_firewall_block"
+                    )
+                    return 403, {
+                        "status": "FIREWALL_BLOCKED",
+                        "mesh_hop": "hop-1-trustplane-firewall",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "trace_id": trace.trace_id,
+                        "traceparent": trace.traceparent,
+                        "firewall": fw_body,
+                    }
+                effective_question = _extract_sanitized_prompt(fw_body, raw_question)
+                turn_payload["question"] = effective_question
+            except httpx.HTTPError as exc:
+                fw_error = exc
+
+        if fw_error is not None:
+            firewall_unavailable = {
+                "status": "FIREWALL_UNAVAILABLE",
+                "detail": str(fw_error),
+                "mesh_hop": "hop-1-trustplane-firewall",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+            }
+            if not self._has_local_stp_fallback():
+                return 503, firewall_unavailable
+            try:
+                await self._get_client().get(
+                    f"{self.config.semantic_url}/health",
+                    headers=trace.propagation_headers(auth.tenant_id),
+                    timeout=2.0,
+                )
+            except httpx.HTTPError:
+                pass
+            else:
+                return 503, firewall_unavailable
+        else:
+            remote = await self._proxy_session_request(
+                "POST",
+                f"/v1/sessions/{session_id}/turns",
+                auth=auth,
+                trace=trace,
+                json_body=turn_payload,
+            )
+            if remote is not None:
+                status_code, body = remote
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_session_turn_{str(body.get('authority_recheck', 'unknown')).lower()}",
+                )
+                return status_code, body
+
+        mgr = self._get_session_manager()
+        try:
+            result = mgr.execute_turn(
+                session_id,
+                question=effective_question,
+                concept_id=turn_payload.get("concept_id"),
+                user_id=turn_payload.get("user_id"),
+                role=turn_payload.get("role"),
+                org_id=turn_payload.get("org_id"),
+                allow_cross_org=turn_payload.get("allow_cross_org"),
+                purpose=turn_payload.get("purpose"),
+                group_by=tuple(str(g) for g in (turn_payload.get("group_by") or ())),
+                filters={
+                    str(k): str(v) for k, v in (turn_payload.get("filters") or {}).items()
+                },
+                requested_fields=tuple(
+                    str(f) for f in (turn_payload.get("requested_fields") or ())
+                ),
+                requested_epistemic_label=turn_payload.get("requested_epistemic_label"),
+                proactive_signals=turn_payload.get("proactive_signals"),
+                traceparent=trace.traceparent,
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_session_turn_{str(result.get('authority_recheck', 'unknown')).lower()}",
+        )
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def revoke_semantic_session(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        req_body = dict(payload or {})
+        remote = await self._proxy_session_request(
+            "POST",
+            f"/v1/sessions/{session_id}/revoke",
+            auth=auth,
+            trace=trace,
+            json_body=req_body,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_session_revoke")
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            result = mgr.revoke(
+                session_id,
+                user_id=req_body.get("user_id"),
+                role=req_body.get("role"),
+                org_id=req_body.get("org_id"),
+                reason=str(req_body.get("reason", "revoked_mid_session")),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_session_revoke")
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def propose_semantic_session_signal(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "POST",
+            f"/v1/sessions/{session_id}/proposals",
+            auth=auth,
+            trace=trace,
+            json_body=payload,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_session_propose")
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            result = mgr.propose_proactive(
+                session_id,
+                concept_id=str(payload["concept_id"]),
+                origin=payload.get("origin", "ENABLED_SIGNAL"),
+                signal_key=payload.get("signal_key"),
+                what_changed=str(payload["what_changed"]),
+                source_ref=str(payload["source_ref"]),
+                facts=list(payload.get("facts") or ()),
+                inferences=list(payload.get("inferences") or ()),
+                next_safe_step=str(
+                    payload.get(
+                        "next_safe_step",
+                        "Review attested metrics and confirm before taking external action.",
+                    )
+                ),
+                target_scope=str(payload.get("target_scope", "")),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_session_propose")
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def control_semantic_session_proposal(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        proposal_id: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "POST",
+            f"/v1/sessions/{session_id}/proposals/{proposal_id}/control",
+            auth=auth,
+            trace=trace,
+            json_body=payload,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(
+                auth.tenant_id, "semantic_session_proposal_control"
+            )
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            result = mgr.control_proposal(
+                session_id,
+                proposal_id,
+                payload["action"],
+                actor_id=payload.get("actor_id"),
+                note=str(payload.get("note") or ""),
+                defer_turns=int(payload.get("defer_turns", 1)),
+                scope=payload.get("scope", "signal"),
+            )
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(
+            auth.tenant_id, "semantic_session_proposal_control"
+        )
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def write_semantic_session_plane(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        plane_name: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "POST",
+            f"/v1/sessions/{session_id}/planes/{plane_name}",
+            auth=auth,
+            trace=trace,
+            json_body=payload,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(
+                auth.tenant_id, "semantic_session_plane_write"
+            )
+            return remote
+
+        mgr = self._get_session_manager()
+        plane_data = payload.get("data", payload)
+        try:
+            result = mgr.write_plane(session_id, plane_name, plane_data)
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_session_plane_write")
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def clear_semantic_session_plane(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+        plane_name: str,
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "DELETE",
+            f"/v1/sessions/{session_id}/planes/{plane_name}",
+            auth=auth,
+            trace=trace,
+        )
+        if remote is not None:
+            self.metrics.record_audit_event(
+                auth.tenant_id, "semantic_session_plane_clear"
+            )
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            result = mgr.clear_plane(session_id, plane_name)
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_session_plane_clear")
+        return 200, self._enrich_session_envelope(
+            result,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def get_semantic_session_receipts(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        session_id: str,
+    ) -> tuple[int, dict[str, Any]]:
+        remote = await self._proxy_session_request(
+            "GET",
+            f"/v1/sessions/{session_id}/receipts",
+            auth=auth,
+            trace=trace,
+        )
+        if remote is not None:
+            return remote
+
+        mgr = self._get_session_manager()
+        try:
+            bundle = mgr.export_session_receipts(session_id)
+        except (KeyError, PermissionError, ValueError) as exc:
+            return self._map_session_exception(exc)
+
+        return 200, self._enrich_session_envelope(
+            bundle,
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )

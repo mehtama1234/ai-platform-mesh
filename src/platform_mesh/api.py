@@ -176,6 +176,64 @@ class SemanticActionRollbackRequest(BaseModel):
     reason: str = ""
 
 
+class MeshSessionCreateRequest(BaseModel):
+    user_id: str = "alice"
+    role: str = "finance_analyst"
+    org_id: str = "org-us"
+    allow_cross_org: bool = False
+    purpose: str = "analytics"
+    attention_budget_max: int = Field(default=5, ge=1)
+    max_proposals_per_turn: int = Field(default=2, ge=1)
+    preferences: dict[str, Any] = Field(default_factory=dict)
+
+
+class MeshSessionTurnRequest(BaseModel):
+    question: str | None = None
+    utterance: str | None = None
+    concept_id: str | None = None
+    user_id: str | None = None
+    role: str | None = None
+    org_id: str | None = None
+    allow_cross_org: bool | None = None
+    purpose: str | None = None
+    group_by: list[str] = Field(default_factory=list)
+    filters: dict[str, str] = Field(default_factory=dict)
+    requested_fields: list[str] = Field(default_factory=list)
+    requested_epistemic_label: str | None = None
+    proactive_signals: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MeshSessionRevokeRequest(BaseModel):
+    user_id: str | None = None
+    role: str | None = None
+    org_id: str | None = None
+    reason: str = "revoked_mid_session"
+
+
+class MeshSessionProposalRequest(BaseModel):
+    concept_id: str = Field(..., min_length=1)
+    origin: Literal["HUMAN_REQUEST", "ENABLED_SIGNAL", "DISCUSSION_IDEA"] = "ENABLED_SIGNAL"
+    signal_key: str | None = None
+    what_changed: str = Field(..., min_length=1)
+    source_ref: str = Field(..., min_length=1)
+    facts: list[str] = Field(default_factory=list)
+    inferences: list[str] = Field(default_factory=list)
+    next_safe_step: str = "Review attested metrics and confirm before taking external action."
+    target_scope: str = ""
+
+
+class MeshSessionProposalControlRequest(BaseModel):
+    action: Literal["correct", "dismiss", "defer", "stop"]
+    actor_id: str | None = None
+    note: str = ""
+    defer_turns: int = Field(default=1, ge=1)
+    scope: Literal["signal", "session"] = "signal"
+
+
+class MeshSessionPlaneWriteRequest(BaseModel):
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -508,7 +566,11 @@ def create_app(
                     repo_root=stp_repo,
                     remote_url=cfg.semantic_url,
                     enforce_attestation=enforce_att,
-                    guarded_prefixes=("/v1/mesh/semantic/", "/v1/mesh/governed-answer"),
+                    guarded_prefixes=(
+                        "/v1/mesh/semantic/",
+                        "/v1/mesh/governed-answer",
+                        "/v1/mesh/sessions",
+                    ),
                 ),
                 ledger=orchestrator.semantic_ledger,
             )
@@ -525,7 +587,11 @@ def create_app(
                     path = str(scope.get("path") or "")
                     if not any(
                         path.startswith(p)
-                        for p in ("/v1/mesh/semantic/", "/v1/mesh/governed-answer")
+                        for p in (
+                            "/v1/mesh/semantic/",
+                            "/v1/mesh/governed-answer",
+                            "/v1/mesh/sessions",
+                        )
                     ):
                         await self.app(scope, receive, send)
                         return
@@ -1415,6 +1481,317 @@ def create_app(
                 "X-Request-ID": trace.request_id,
                 "X-Platform-Tenant": auth_ctx.tenant_id,
                 "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/sessions")
+    async def create_semantic_session(
+        req: MeshSessionCreateRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.create_semantic_session(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/sessions")
+    async def list_semantic_sessions(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.list_semantic_sessions(
+            auth=auth_ctx,
+            trace=trace,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+            },
+        )
+
+    @app.get("/v1/mesh/sessions/{session_id}")
+    async def get_semantic_session(
+        session_id: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.get_semantic_session(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+            },
+        )
+
+    @app.post("/v1/mesh/sessions/{session_id}/turns")
+    async def execute_semantic_session_turn(
+        session_id: str,
+        req: MeshSessionTurnRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.execute_semantic_session_turn(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            payload=req.model_dump(exclude_none=True),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/sessions/{session_id}/revoke")
+    async def revoke_semantic_session(
+        session_id: str,
+        req: MeshSessionRevokeRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.revoke_semantic_session(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            payload=req.model_dump(exclude_none=True) if req else {},
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/sessions/{session_id}/proposals")
+    async def propose_semantic_session_signal(
+        session_id: str,
+        req: MeshSessionProposalRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.propose_semantic_session_signal(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/sessions/{session_id}/proposals/{proposal_id}/control")
+    async def control_semantic_session_proposal(
+        session_id: str,
+        proposal_id: str,
+        req: MeshSessionProposalControlRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.control_semantic_session_proposal(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            proposal_id=proposal_id,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/sessions/{session_id}/planes/{plane_name}")
+    async def write_semantic_session_plane(
+        session_id: str,
+        plane_name: str,
+        req: MeshSessionPlaneWriteRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.write_semantic_session_plane(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            plane_name=plane_name,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.delete("/v1/mesh/sessions/{session_id}/planes/{plane_name}")
+    async def clear_semantic_session_plane(
+        session_id: str,
+        plane_name: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.clear_semantic_session_plane(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+            plane_name=plane_name,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/sessions/{session_id}/receipts")
+    async def get_semantic_session_receipts(
+        session_id: str,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.get_semantic_session_receipts(
+            auth=auth_ctx,
+            trace=trace,
+            session_id=session_id,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
             },
         )
 
