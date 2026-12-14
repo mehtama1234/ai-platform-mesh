@@ -18,7 +18,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from platform_mesh import __version__
 from platform_mesh.auth import TenantAuthenticator
@@ -289,6 +289,44 @@ class MeshComplianceCertifyRequest(BaseModel):
     include_tee: bool = False
     include_html_dossier: bool = True
     clinical_evidence: dict[str, Any] | None = None
+
+
+class MeshFederationWitnessRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    action: str | None = None
+    checkpoint: dict[str, Any] | None = None
+    verify_only: bool = False
+    quorum_required: int | None = None
+    trusted_peers: dict[str, str] | list[dict[str, Any]] | None = None
+    prior_checkpoints: list[dict[str, Any]] | None = None
+    enroll_peer: dict[str, Any] | None = None
+
+
+class MeshStreamGovernRequest(BaseModel):
+    stream_id: str | None = None
+    stream_type: Literal["token", "tool_call", "voice_turn", "actuator_command"] = "token"
+    chunks: list[Any] = Field(default_factory=list)
+    user_id: str = "alice"
+    role: str = "finance_analyst"
+    org_id: str = "org-us"
+    allow_cross_org: bool = False
+    concept_id: str | None = None
+    execution_boundary: Literal[
+        "read_only",
+        "read_and_propose_escalation",
+        "hitl_signed_action",
+        "physical_interlock_required",
+    ] = "read_only"
+    allowed_tool_names: list[str] = Field(default_factory=list)
+    max_chunks: int = Field(default=1000, ge=1)
+    max_attention_units: int | None = None
+    attention_budget_max: int | None = None
+    delegation_chain: list[dict[str, Any]] | str | None = None
+    redact_pii: bool = True
+    enforce_attestation: bool = True
+    actuator_bounds: dict[str, Any] | None = None
+    stream: bool = True
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -1970,6 +2008,90 @@ def create_app(
             status_code=status_code,
             content=body,
             headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/federation/witness")
+    async def federate_mesh_witness(
+        req: MeshFederationWitnessRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.federate_witness(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(exclude_none=True) if req is not None else {},
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/stream/govern")
+    async def govern_mesh_stream(
+        req: MeshStreamGovernRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> Response:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        payload = req.model_dump(exclude_none=True)
+
+        if not req.stream:
+            status_code, body = await orchestrator.govern_stream_sync(
+                auth=auth_ctx,
+                trace=trace,
+                payload=payload,
+            )
+            return JSONResponse(
+                status_code=status_code,
+                content=body,
+                headers={
+                    "traceparent": trace.traceparent,
+                    "X-Request-ID": trace.request_id,
+                    "X-Platform-Tenant": auth_ctx.tenant_id,
+                    "X-RateLimit-Remaining": str(remaining),
+                },
+            )
+
+        async def _stream_gen() -> AsyncIterator[str]:
+            async for event_name, event_payload in orchestrator.stream_govern_events(
+                auth=auth_ctx,
+                trace=trace,
+                payload=payload,
+            ):
+                yield _sse_frame(event_name, event_payload)
+
+        return StreamingResponse(
+            _stream_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
                 "traceparent": trace.traceparent,
                 "X-Request-ID": trace.request_id,
                 "X-Platform-Tenant": auth_ctx.tenant_id,

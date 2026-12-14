@@ -182,6 +182,7 @@ class MeshOrchestrator:
         self._action_manager: Any | None = None
         self._session_manager: Any | None = None
         self._delegation_manager: Any | None = None
+        self._federation_manager: Any | None = None
         self._ed25519_key_pair: Any | None = None
 
     def _get_semantic_ledger(self) -> Any:
@@ -252,6 +253,9 @@ class MeshOrchestrator:
         return self._client
 
     async def aclose(self) -> None:
+        if self._federation_manager is not None:
+            self._federation_manager.close()
+            self._federation_manager = None
         if self._client is not None and self._external_client is None:
             await self._client.aclose()
             self._client = None
@@ -3303,6 +3307,794 @@ class MeshOrchestrator:
             "overall_status": overall_status,
             "verified": ver.valid,
             "verification": ver.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "hop_latency_ms": latency_ms,
+            "mode": "local_fallback",
+        }
+
+    # --- Hop 6: Federated Merkle Witness Mesh & Streaming Semantic Guard (v7.0.0) ---
+
+    def _get_federation_manager(self) -> Any:
+        if self._federation_manager is None:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.federation_mesh import FederationMeshManager
+
+            self._federation_manager = FederationMeshManager(
+                node_id="mesh-hop6-local",
+                org_id="org-us",
+                ledger=self._get_semantic_ledger(),
+                signer=self._get_ed25519_key_pair(),
+                delegation_manager=self._get_delegation_manager(),
+                default_quorum=1,
+            )
+        return self._federation_manager
+
+    @property
+    def federation_manager(self) -> Any:
+        return self._get_federation_manager()
+
+    def _verify_witness_locally_if_available(
+        self,
+        checkpoint_data: dict[str, Any],
+        *,
+        trusted_peers: Any = None,
+        prior_checkpoints: Any = None,
+        quorum_required: int | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.federation_mesh import verify_witness_checkpoint
+        except ModuleNotFoundError:
+            return None
+
+        res = verify_witness_checkpoint(
+            checkpoint_data,
+            trusted_peers=trusted_peers,
+            prior_checkpoints=prior_checkpoints or (),
+            quorum_required=quorum_required,
+        )
+        return res.to_dict()
+
+    @staticmethod
+    def _extract_checkpoint_candidate(data: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(data, dict):
+            return None
+        if isinstance(data.get("checkpoint"), dict):
+            return dict(data["checkpoint"])
+        if (
+            data.get("schema") == "semantic-trust-plane.witness-checkpoint.v1"
+            or (
+                "checkpoint_id" in data
+                and "node_id" in data
+                and "merkle_root" in data
+                and "origin_signature_b64" in data
+            )
+        ):
+            return dict(data)
+        return None
+
+    async def federate_witness(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Proxy witness/verify-witness to Hop 6 or fall back locally to FederationMeshManager."""
+        req_data = dict(payload or {})
+        verify_only = bool(req_data.get("verify_only", False))
+        remote_path = "/v1/federation/verify-witness" if verify_only else "/v1/federation/witness"
+        remote_body = {
+            k: v for k, v in req_data.items() if k not in ("verify_only", "enroll_peer")
+        }
+
+        t0 = time.perf_counter()
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}{remote_path}",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=remote_body,
+            )
+            if (
+                resp.status_code < 500 and resp.status_code not in (404, 501)
+            ) or not self._has_local_stp_fallback():
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                body = self._safe_json(resp)
+
+                chk_for_local = (
+                    self._extract_checkpoint_candidate(req_data)
+                    if verify_only
+                    else self._extract_checkpoint_candidate(body)
+                )
+                local_ver: dict[str, Any] | None = None
+                if resp.status_code == 200 and chk_for_local is not None:
+                    local_ver = self._verify_witness_locally_if_available(
+                        chk_for_local,
+                        trusted_peers=req_data.get("trusted_peers"),
+                        prior_checkpoints=req_data.get("prior_checkpoints"),
+                        quorum_required=req_data.get("quorum_required"),
+                    )
+
+                out: dict[str, Any] = {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "remote",
+                }
+                effective_status = resp.status_code
+                if local_ver is not None:
+                    out["local_verification"] = local_ver
+                    if verify_only:
+                        remote_valid = bool(body.get("valid", False))
+                        combined_valid = remote_valid and bool(local_ver.get("valid", False))
+                        out["valid"] = combined_valid
+                        out["verified"] = combined_valid
+                        if remote_valid and not local_ver.get("valid", False):
+                            out["status"] = local_ver["status"]
+                            out["reason"] = local_ver["reason"]
+                            out["equivocation_detected"] = bool(
+                                local_ver.get("equivocation_detected", False)
+                            )
+                            if "alert" in local_ver:
+                                out["alert"] = local_ver["alert"]
+                    else:
+                        out["verified"] = bool(local_ver.get("valid", False))
+                        if local_ver.get("equivocation_detected"):
+                            effective_status = 409
+                            out["valid"] = False
+                            out["status"] = "EQUIVOCATION_DETECTED"
+                            out["equivocation_detected"] = True
+                            if "alert" in local_ver:
+                                out["alert"] = local_ver["alert"]
+                elif resp.status_code == 409:
+                    out["verified"] = False
+                    out.setdefault("valid", False)
+                    is_equivocation = (
+                        body.get("status") == "EQUIVOCATION_DETECTED"
+                        or "alert" in body
+                    )
+                    out.setdefault("equivocation_detected", is_equivocation)
+                elif resp.status_code >= 400:
+                    out["verified"] = False
+                else:
+                    out["verified"] = bool(body.get("valid", body.get("quorum_met", False)))
+
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_federation_witness_{str(out.get('status', effective_status)).lower()}",
+                )
+                return effective_status, out
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+
+        _resolve_semantic_trust_plane_repo()
+        from semantic_trust_plane.federation_mesh import (
+            EquivocationError,
+            FederationAuthError,
+            FederationConflictError,
+            FederationValidationError,
+        )
+
+        fed_mgr = self._get_federation_manager()
+
+        try:
+            enroll_cfg = req_data.get("enroll_peer")
+            if isinstance(enroll_cfg, dict):
+                fed_mgr.enroll_peer(
+                    node_id=str(enroll_cfg["node_id"]),
+                    endpoint_url=str(enroll_cfg.get("endpoint_url") or f"local://{enroll_cfg['node_id']}"),
+                    public_key_b64=str(enroll_cfg["public_key_b64"]),
+                    org_id=str(enroll_cfg.get("org_id", "org-us")),
+                    key_id=enroll_cfg.get("key_id"),
+                    handshake=enroll_cfg.get("handshake"),
+                )
+
+            if req_data.get("action") == "enroll_peer" and not verify_only:
+                peer_src = enroll_cfg if isinstance(enroll_cfg, dict) else req_data
+                peer = fed_mgr.enroll_peer(
+                    node_id=str(peer_src["node_id"]),
+                    endpoint_url=str(peer_src.get("endpoint_url") or f"local://{peer_src['node_id']}"),
+                    public_key_b64=str(peer_src["public_key_b64"]),
+                    org_id=str(peer_src.get("org_id", "org-us")),
+                    key_id=peer_src.get("key_id"),
+                    handshake=peer_src.get("handshake"),
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_federation_peer_enrolled")
+                return 200, {
+                    "peer": peer.to_dict(),
+                    "verified": True,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "local_fallback",
+                }
+
+            chk_input = self._extract_checkpoint_candidate(req_data)
+
+            if verify_only:
+                target_chk = chk_input if chk_input is not None else req_data
+                res = fed_mgr.verify_witness(
+                    target_chk,
+                    trusted_peers=req_data.get("trusted_peers"),
+                    prior_checkpoints=req_data.get("prior_checkpoints"),
+                    quorum_required=req_data.get("quorum_required"),
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_federation_verify_{res.status.lower()}",
+                )
+                return 200, {
+                    **res.to_dict(),
+                    "verified": res.valid,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "local_fallback",
+                }
+
+            if chk_input is None:
+                chk = fed_mgr.create_checkpoint(quorum_required=req_data.get("quorum_required"))
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_federation_checkpoint_created")
+                return 200, {
+                    **chk.to_dict(),
+                    "verified": chk.quorum_met,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "local_fallback",
+                }
+
+            trusted_peers = req_data.get("trusted_peers")
+            origin_nid = str(chk_input.get("node_id") or "")
+            if origin_nid and trusted_peers is not None and fed_mgr.get_peer(origin_nid) is None:
+                if isinstance(trusted_peers, dict) and origin_nid in trusted_peers:
+                    fed_mgr.enroll_peer(
+                        node_id=origin_nid,
+                        endpoint_url=f"local://{origin_nid}",
+                        public_key_b64=str(trusted_peers[origin_nid]),
+                        org_id=str(chk_input.get("org_id", "org-us")),
+                    )
+                elif isinstance(trusted_peers, list):
+                    for item in trusted_peers:
+                        if isinstance(item, dict) and str(item.get("node_id")) == origin_nid:
+                            if str(item.get("status", "ENROLLED")) == "ENROLLED":
+                                fed_mgr.enroll_peer(
+                                    node_id=origin_nid,
+                                    endpoint_url=str(item.get("endpoint_url") or f"local://{origin_nid}"),
+                                    public_key_b64=str(item["public_key_b64"]),
+                                    org_id=str(item.get("org_id", chk_input.get("org_id", "org-us"))),
+                                    key_id=item.get("key_id"),
+                                )
+                            break
+
+            witnessed = fed_mgr.witness_checkpoint(
+                chk_input,
+                quorum_required=req_data.get("quorum_required"),
+            )
+            ver = fed_mgr.verify_witness(
+                witnessed,
+                quorum_required=req_data.get("quorum_required"),
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_federation_witness_{ver.status.lower()}",
+            )
+            return 200, {
+                **witnessed.to_dict(),
+                "verified": witnessed.quorum_met and ver.valid,
+                "local_verification": ver.to_dict(),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "local_fallback",
+            }
+        except EquivocationError as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_federation_equivocation_detected")
+            return 409, {
+                "valid": False,
+                "verified": False,
+                "status": "EQUIVOCATION_DETECTED",
+                "equivocation_detected": True,
+                "alert": exc.alert.to_dict(),
+                "detail": str(exc),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "local_fallback",
+            }
+        except FederationAuthError as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.metrics.record_audit_event(auth.tenant_id, f"semantic_federation_{exc.code.lower()}")
+            return 403, {
+                "valid": False,
+                "verified": False,
+                "status": exc.code,
+                "detail": str(exc),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "local_fallback",
+            }
+        except FederationConflictError as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.metrics.record_audit_event(auth.tenant_id, f"semantic_federation_{exc.code.lower()}")
+            return 409, {
+                "valid": False,
+                "verified": False,
+                "status": exc.code,
+                "detail": str(exc),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "local_fallback",
+            }
+        except (FederationValidationError, KeyError, ValueError) as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            code = getattr(exc, "code", "INVALID_REQUEST")
+            self.metrics.record_audit_event(auth.tenant_id, f"semantic_federation_{str(code).lower()}")
+            return 400, {
+                "valid": False,
+                "verified": False,
+                "status": code,
+                "detail": str(exc),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "local_fallback",
+            }
+
+    def _build_local_stream_guard(
+        self,
+        *,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> Any:
+        _resolve_semantic_trust_plane_repo()
+        from semantic_trust_plane.agent_runtime import AttentionBudget
+        from semantic_trust_plane.models import Principal
+        from semantic_trust_plane.streaming_guard import StreamGuardConfig, StreamingSemanticGuard
+
+        budget_max = payload.get("attention_budget_max")
+        attention_budget = (
+            AttentionBudget(
+                max_proposals_per_session=int(budget_max),
+                max_proposals_per_turn=max(1, int(budget_max)),
+            )
+            if budget_max is not None and int(budget_max) >= 1
+            else None
+        )
+        max_att = payload.get("max_attention_units")
+        if max_att is None and budget_max is not None and int(budget_max) <= 0:
+            max_att = int(budget_max)
+
+        fed_mgr = self._get_federation_manager()
+        cfg_kwargs: dict[str, Any] = {
+            "stream_type": str(payload.get("stream_type", "token")),
+            "principal": Principal(
+                user_id=str(payload.get("user_id", "alice")),
+                role=str(payload.get("role", "finance_analyst")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+            ),
+            "concept_id": payload.get("concept_id"),
+            "execution_boundary": str(payload.get("execution_boundary", "read_only")),
+            "allowed_tool_names": tuple(str(x) for x in (payload.get("allowed_tool_names") or ())),
+            "max_chunks": int(payload.get("max_chunks", 1000)),
+            "attention_budget": attention_budget,
+            "max_attention_units": int(max_att) if max_att is not None else None,
+            "delegation_chain": payload.get("delegation_chain"),
+            "delegation_manager": self._get_delegation_manager(),
+            "claim_crl": fed_mgr.claim_crl,
+            "redact_pii": bool(payload.get("redact_pii", True)),
+            "enforce_attestation": bool(payload.get("enforce_attestation", True)),
+            "actuator_bounds": payload.get("actuator_bounds"),
+            "traceparent": trace.traceparent,
+        }
+        if payload.get("stream_id"):
+            cfg_kwargs["stream_id"] = str(payload["stream_id"])
+        config = StreamGuardConfig(**cfg_kwargs)
+        repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+        return StreamingSemanticGuard(
+            config,
+            repo_root=repo,
+            ledger=self._get_semantic_ledger(),
+            signer=self._get_ed25519_key_pair(),
+        )
+
+    def _verify_streaming_receipt_if_available(
+        self, receipt_dict: dict[str, Any] | None
+    ) -> tuple[bool | None, str | None]:
+        if not isinstance(receipt_dict, dict) or not receipt_dict.get("signature_b64"):
+            return None, None
+        try:
+            _resolve_semantic_trust_plane_repo()
+            from semantic_trust_plane.streaming_guard import verify_streaming_receipt
+        except ModuleNotFoundError:
+            return None, None
+        ok, msg = verify_streaming_receipt(receipt_dict)
+        return ok, msg
+
+    async def stream_govern_events(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Atomically dispatch POST /v1/stream/govern to remote STP or local StreamingSemanticGuard."""
+        req_data = dict(payload)
+        upstream_payload = {**req_data, "stream": True}
+        upstream_headers = {
+            **trace.propagation_headers(auth.tenant_id),
+            "Accept": "text/event-stream",
+        }
+        upstream_url = f"{self.config.semantic_url}/v1/stream/govern"
+        client = self._get_client()
+
+        committed_remote = False
+        try:
+            async with client.stream(
+                "POST",
+                upstream_url,
+                headers=upstream_headers,
+                json=upstream_payload,
+            ) as resp:
+                if (
+                    resp.status_code >= 500 or resp.status_code in (404, 501)
+                ) and self._has_local_stp_fallback():
+                    pass
+                elif resp.status_code == 200:
+                    committed_remote = True
+                    yield (
+                        "trace_started",
+                        {
+                            "trace_id": trace.trace_id,
+                            "request_id": trace.request_id,
+                            "traceparent": trace.traceparent,
+                            "tenant_id": auth.tenant_id,
+                            "mesh_hop": "hop-6-semantic-trust-plane",
+                            "mesh_tenant_id": auth.tenant_id,
+                            "mode": "remote",
+                            "stream_type": str(req_data.get("stream_type", "token")),
+                        },
+                    )
+
+                    ev_name = "message"
+                    data_lines: list[str] = []
+                    saw_done = False
+                    last_stream_id: str | None = None
+                    terminal_status = "COMPLETED"
+                    chunk_count = 0
+                    last_receipt: dict[str, Any] | None = None
+
+                    def _parse_block(name: str, lines: list[str]) -> tuple[str, dict[str, Any]]:
+                        raw = "\n".join(lines)
+                        try:
+                            parsed = json.loads(raw)
+                            if not isinstance(parsed, dict):
+                                parsed = {"data": parsed}
+                        except Exception:
+                            parsed = {"raw_data": raw}
+                        return name, parsed
+
+                    async def _process_remote_event(
+                        name: str, raw_obj: dict[str, Any]
+                    ) -> tuple[str, dict[str, Any]]:
+                        nonlocal saw_done, last_stream_id, terminal_status, chunk_count, last_receipt
+                        if name == "done":
+                            saw_done = True
+                        if raw_obj.get("stream_id"):
+                            last_stream_id = str(raw_obj["stream_id"])
+                        if name == "chunk":
+                            chunk_count += 1
+                            if raw_obj.get("action") == "ABORT" and raw_obj.get("abort_status"):
+                                terminal_status = str(raw_obj["abort_status"])
+                        elif name == "circuit_breaker" and raw_obj.get("abort_status"):
+                            terminal_status = str(raw_obj["abort_status"])
+                        elif name == "receipt_checkpoint":
+                            if raw_obj.get("status"):
+                                terminal_status = str(raw_obj["status"])
+                            ok, ver_msg = self._verify_streaming_receipt_if_available(raw_obj)
+                            if ok is not None:
+                                raw_obj = {
+                                    **raw_obj,
+                                    "verified": ok,
+                                    "verification_message": ver_msg,
+                                }
+                            last_receipt = raw_obj
+
+                        enriched = {
+                            **raw_obj,
+                            "trace_id": trace.trace_id,
+                            "traceparent": trace.traceparent,
+                            "mesh_hop": "hop-6-semantic-trust-plane",
+                            "mesh_tenant_id": auth.tenant_id,
+                            "mode": "remote",
+                        }
+                        return name, enriched
+
+                    async for line in resp.aiter_lines():
+                        if line == "":
+                            if data_lines:
+                                name, obj = _parse_block(ev_name, data_lines)
+                                yield await _process_remote_event(name, obj)
+                            ev_name = "message"
+                            data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            ev_name = line[6:].strip() or "message"
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+
+                    if data_lines:
+                        name, obj = _parse_block(ev_name, data_lines)
+                        yield await _process_remote_event(name, obj)
+
+                    self.metrics.record_audit_event(
+                        auth.tenant_id,
+                        f"semantic_stream_{terminal_status.lower()}",
+                    )
+                    if not saw_done:
+                        yield (
+                            "done",
+                            {
+                                "stream_id": last_stream_id,
+                                "stream_type": str(req_data.get("stream_type", "token")),
+                                "status": terminal_status,
+                                "chunk_count": chunk_count,
+                                "receipt": last_receipt,
+                                "trace_id": trace.trace_id,
+                                "request_id": trace.request_id,
+                                "traceparent": trace.traceparent,
+                                "mesh_hop": "hop-6-semantic-trust-plane",
+                                "mesh_tenant_id": auth.tenant_id,
+                                "mode": "remote",
+                            },
+                        )
+                    return
+                else:
+                    raw_err = await resp.aread()
+                    try:
+                        err_json = json.loads(raw_err.decode("utf-8"))
+                        if not isinstance(err_json, dict):
+                            err_json = {"detail": err_json}
+                    except Exception:
+                        err_json = {"detail": raw_err.decode("utf-8", errors="replace")}
+                    committed_remote = True
+                    yield (
+                        "trace_started",
+                        {
+                            "trace_id": trace.trace_id,
+                            "request_id": trace.request_id,
+                            "traceparent": trace.traceparent,
+                            "tenant_id": auth.tenant_id,
+                            "mesh_hop": "hop-6-semantic-trust-plane",
+                            "mesh_tenant_id": auth.tenant_id,
+                            "mode": "remote",
+                            "stream_type": str(req_data.get("stream_type", "token")),
+                        },
+                    )
+                    yield (
+                        "error",
+                        {
+                            "status_code": resp.status_code,
+                            **err_json,
+                            "trace_id": trace.trace_id,
+                            "traceparent": trace.traceparent,
+                            "mesh_hop": "hop-6-semantic-trust-plane",
+                            "mesh_tenant_id": auth.tenant_id,
+                            "mode": "remote",
+                        },
+                    )
+                    yield (
+                        "done",
+                        {
+                            "status": "ERROR",
+                            "status_code": resp.status_code,
+                            "trace_id": trace.trace_id,
+                            "request_id": trace.request_id,
+                            "traceparent": trace.traceparent,
+                            "mesh_hop": "hop-6-semantic-trust-plane",
+                            "mesh_tenant_id": auth.tenant_id,
+                            "mode": "remote",
+                        },
+                    )
+                    return
+        except httpx.HTTPError:
+            if committed_remote or not self._has_local_stp_fallback():
+                raise
+
+        guard = self._build_local_stream_guard(trace=trace, payload=req_data)
+        yield (
+            "trace_started",
+            {
+                "trace_id": trace.trace_id,
+                "request_id": trace.request_id,
+                "traceparent": trace.traceparent,
+                "tenant_id": auth.tenant_id,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "mode": "local_fallback",
+                "stream_id": guard.stream_id,
+                "stream_type": guard.config.stream_type,
+            },
+        )
+        yield (
+            "stream_started",
+            {
+                "stream_id": guard.stream_id,
+                "stream_type": guard.config.stream_type,
+                "execution_boundary": guard.config.execution_boundary,
+                "concept_id": guard.config.concept_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "mode": "local_fallback",
+            },
+        )
+
+        chunks = list(req_data.get("chunks") or [])
+        async for res in guard.intercept_stream(chunks):
+            yield (
+                "chunk",
+                {
+                    **res.to_dict(),
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "mode": "local_fallback",
+                },
+            )
+            if res.action == "ABORT":
+                yield (
+                    "circuit_breaker",
+                    {
+                        "stream_id": guard.stream_id,
+                        "seq": res.seq,
+                        "abort_status": res.abort_status,
+                        "abort_reason": res.abort_reason,
+                        "violations": list(res.violations),
+                        "trace_id": trace.trace_id,
+                        "traceparent": trace.traceparent,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "local_fallback",
+                    },
+                )
+
+        receipt = guard.finalize()
+        receipt_dict = receipt.to_dict()
+        ok, ver_msg = self._verify_streaming_receipt_if_available(receipt_dict)
+        yield (
+            "receipt_checkpoint",
+            {
+                **receipt_dict,
+                "verified": ok,
+                "verification_message": ver_msg,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "mode": "local_fallback",
+            },
+        )
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_stream_{receipt.status.lower()}",
+        )
+        yield (
+            "done",
+            {
+                "stream_id": receipt.stream_id,
+                "stream_type": receipt.stream_type,
+                "status": receipt.status,
+                "chunk_count": receipt.chunk_count,
+                "accepted_chunks": receipt.accepted_chunks,
+                "redacted_chunks": receipt.redacted_chunks,
+                "total_pii_redactions": receipt.total_pii_redactions,
+                "chunk_merkle_root": receipt.chunk_merkle_root,
+                "verified": ok,
+                "receipt": receipt_dict,
+                "trace_id": trace.trace_id,
+                "request_id": trace.request_id,
+                "traceparent": trace.traceparent,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "mode": "local_fallback",
+            },
+        )
+
+    async def govern_stream_sync(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Non-SSE JSON execution of POST /v1/stream/govern with remote proxy + local fallback."""
+        req_data = {**payload, "stream": False}
+        t0 = time.perf_counter()
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/stream/govern",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=req_data,
+            )
+            if (
+                resp.status_code < 500 and resp.status_code not in (404, 501)
+            ) or not self._has_local_stp_fallback():
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                body = self._safe_json(resp)
+                receipt_dict = body.get("receipt") if isinstance(body.get("receipt"), dict) else None
+                ok, ver_msg = self._verify_streaming_receipt_if_available(receipt_dict)
+                out = {
+                    **body,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "remote",
+                }
+                if ok is not None:
+                    out["verified"] = ok
+                    out["verification_message"] = ver_msg
+                return resp.status_code, out
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+
+        guard = self._build_local_stream_guard(trace=trace, payload=req_data)
+        chunks_out: list[dict[str, Any]] = []
+        async for res in guard.intercept_stream(list(req_data.get("chunks") or [])):
+            chunks_out.append(res.to_dict())
+        receipt = guard.finalize()
+        receipt_dict = receipt.to_dict()
+        ok, ver_msg = self._verify_streaming_receipt_if_available(receipt_dict)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_stream_{receipt.status.lower()}",
+        )
+        return 200, {
+            "chunks": chunks_out,
+            "receipt": receipt_dict,
+            "verified": ok,
+            "verification_message": ver_msg,
             "mesh_hop": "hop-6-semantic-trust-plane",
             "mesh_tenant_id": auth.tenant_id,
             "trace_id": trace.trace_id,
