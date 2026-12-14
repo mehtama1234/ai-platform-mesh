@@ -272,6 +272,25 @@ class MeshSessionPlaneWriteRequest(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
+class MeshComplianceCertifyRequest(BaseModel):
+    frameworks: (
+        list[
+            Literal[
+                "eu_ai_act",
+                "soc2_type2",
+                "hipaa_safe_harbor",
+                "cfr_part_11",
+                "iso_42001",
+            ]
+        ]
+        | None
+    ) = None
+    run_eval: bool = False
+    include_tee: bool = False
+    include_html_dossier: bool = True
+    clinical_evidence: dict[str, Any] | None = None
+
+
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -1914,6 +1933,39 @@ def create_app(
             trace=trace,
             payload=req.model_dump(),
         )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/compliance/certify")
+    async def certify_mesh_compliance(
+        req: MeshComplianceCertifyRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        try:
+            status_code, body = await orchestrator.certify_compliance(
+                auth=auth_ctx,
+                trace=trace,
+                payload=req.model_dump() if req is not None else {},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(
             status_code=status_code,
             content=body,

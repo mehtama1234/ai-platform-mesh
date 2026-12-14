@@ -3151,3 +3151,162 @@ class MeshOrchestrator:
         if hop1_error is not None:
             out["hop1_error"] = hop1_error
         return 200, out
+
+    async def certify_compliance(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Issue and offline-verify a Hop-6 ComplianceCertificationBundle (remote or local fallback)."""
+        req_body = dict(payload or {})
+        allowed_frameworks = (
+            "eu_ai_act",
+            "soc2_type2",
+            "hipaa_safe_harbor",
+            "cfr_part_11",
+            "iso_42001",
+        )
+        frameworks = req_body.get("frameworks")
+        if frameworks is not None:
+            if not isinstance(frameworks, (list, tuple)):
+                raise ValueError("frameworks must be a list of regulatory framework IDs.")
+            for fw in frameworks:
+                if fw not in allowed_frameworks:
+                    raise ValueError(
+                        f"Unknown regulatory framework '{fw}'. Expected one of {allowed_frameworks}."
+                    )
+
+        remote_body: dict[str, Any] = {
+            "frameworks": list(frameworks) if frameworks is not None else None,
+            "run_eval": bool(req_body.get("run_eval", False)),
+            "include_tee": bool(req_body.get("include_tee", False)),
+            "include_html_dossier": bool(req_body.get("include_html_dossier", True)),
+            "clinical_evidence": req_body.get("clinical_evidence"),
+        }
+
+        t0 = time.perf_counter()
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/compliance/certify",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=remote_body,
+            )
+            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                body = self._safe_json(resp)
+                matrix_dict = body.get("matrix") if isinstance(body.get("matrix"), dict) else None
+                overall_status = body.get("overall_status") or (
+                    matrix_dict.get("overall_status") if matrix_dict else None
+                )
+                verification_dict: dict[str, Any] | None = (
+                    dict(body["verification"])
+                    if isinstance(body.get("verification"), dict)
+                    else None
+                )
+                verified: bool
+                if (
+                    resp.status_code == 200
+                    and body.get("schema") == "semantic-trust-plane.compliance-bundle.v1"
+                    and isinstance(body.get("provenance"), dict)
+                    and matrix_dict is not None
+                ):
+                    try:
+                        _resolve_semantic_trust_plane_repo()
+                        from semantic_trust_plane.compliance_engine import (
+                            verify_compliance_bundle,
+                        )
+
+                        ver = verify_compliance_bundle(
+                            body,
+                            require_provenance=True,
+                            verify_html_zero_cdn=True,
+                        )
+                        verified = ver.valid
+                        verification_dict = ver.to_dict()
+                    except ModuleNotFoundError:
+                        verified = bool(body.get("verified", True))
+                elif resp.status_code == 200:
+                    verified = bool(body.get("verified", True))
+                else:
+                    verified = bool(body.get("verified", False))
+
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_compliance_certify_{str(overall_status or resp.status_code).lower()}",
+                )
+                out: dict[str, Any] = {
+                    **body,
+                    "verified": verified,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "hop_latency_ms": latency_ms,
+                    "mode": "remote",
+                }
+                if overall_status is not None:
+                    out["overall_status"] = overall_status
+                if verification_dict is not None:
+                    out["verification"] = verification_dict
+                return resp.status_code, out
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+
+        repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+        if repo is None:
+            raise RuntimeError(
+                "semantic-trust-plane repository not found for local compliance fallback."
+            )
+        from semantic_trust_plane.compliance_engine import (
+            ComplianceEngine,
+            verify_compliance_bundle,
+        )
+
+        action_mgr = (
+            self._action_manager
+            if self._action_manager is not None
+            and Path(self._action_manager.repo_root).resolve() == Path(repo).resolve()
+            else None
+        )
+        engine = ComplianceEngine(
+            repo_root=repo,
+            ledger=self._get_semantic_ledger(),
+            action_manager=action_mgr,
+            delegation_manager=self._get_delegation_manager(),
+            signer=self._get_ed25519_key_pair(),
+        )
+        bundle = engine.certify(
+            frameworks=remote_body["frameworks"],
+            run_eval=remote_body["run_eval"],
+            clinical_evidence=remote_body["clinical_evidence"],
+            include_tee=remote_body["include_tee"],
+            include_html_dossier=remote_body["include_html_dossier"],
+        )
+        bundle_dict = bundle.to_dict()
+        ver = verify_compliance_bundle(
+            bundle_dict,
+            require_provenance=True,
+            verify_html_zero_cdn=True,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        overall_status = bundle.matrix.overall_status
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_compliance_certify_{overall_status.lower()}",
+        )
+        return 200, {
+            **bundle_dict,
+            "overall_status": overall_status,
+            "verified": ver.valid,
+            "verification": ver.to_dict(),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "hop_latency_ms": latency_ms,
+            "mode": "local_fallback",
+        }
