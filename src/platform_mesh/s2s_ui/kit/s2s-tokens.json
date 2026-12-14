@@ -1,0 +1,64 @@
+{
+  "$schema": "s2s-drawing-kit/tokens@1",
+  "name": "Sense to Silicon drawing kit",
+  "color": {
+    "light": {
+      "page": "#f4ede1",
+      "paper": "#fbf8f2",
+      "sand": "#ece4d5",
+      "line": "#dccfba",
+      "ink": "#211a16",
+      "muted": "#54493f",
+      "control": { "value": "#8f7d69", "use": "controls and graphics only; never text on light" },
+      "espresso": "#3a2e26",
+      "peach": { "value": "#e3b98f", "use": "accent on dark only" },
+      "rust": { "value": "#9b4019", "use": "the ONE thing in focus per screen" },
+      "plate": "#e8e0d5",
+      "highlight": "#fffdf8"
+    },
+    "dark": {
+      "page": "#0f0b09",
+      "paper": "#1a1410",
+      "sand": "#241c17",
+      "line": "#3a2e26",
+      "ink": "#f4ede1",
+      "muted": "#c9bba8",
+      "control": "#8f7d69",
+      "peach": "#e3b98f",
+      "rust": "#ef8a57"
+    },
+    "iso": {
+      "faceTop": "#fbf8f2",
+      "faceLeft": "#ece4d5",
+      "faceRight": "#dccfba",
+      "seam": "#8f7d69",
+      "darkTop": "#4a3b31",
+      "darkLeft": "#3a2e26",
+      "darkRight": "#2e241e"
+    },
+    "alpha": {
+      "plateShadow": "rgba(58,46,38,.08)",
+      "contactShadow": "rgba(58,46,38,.10)",
+      "needleShadow": "rgba(58,46,38,.28)",
+      "focusTint": "rgba(155,64,25,.12)"
+    },
+    "never": ["green", "blue links", "#ffffff", "gradients", "glow", "emoji", "photoreal or generated raster", "3D bar charts"]
+  },
+  "font": {
+    "display": { "family": "Fraunces", "weight": 400, "use": "two-part headlines: plain statement, italic turn" },
+    "body": { "family": "Inter Tight", "weight": [400, 500] },
+    "mono": { "family": "JetBrains Mono", "weight": [400, 500], "use": "figures, eyebrows, captions, title blocks" },
+    "numerals": "tabular-nums lining-nums",
+    "size": { "min": 12, "caption": 12, "label": 13, "leader": 14, "body": 16, "lead": 19, "h3": 28, "h2": 44, "h1": 64, "readout": 40 }
+  },
+  "space": { "grid": 8, "radius": 6, "line": 1.5, "seam": 1, "focusLine": 2, "target": 44, "captionMaxChars": 90 },
+  "iso": { "angle": 30, "cos": 0.8660254, "sin": 0.5, "projection": "x = (X - Y) * cos30, y = (X + Y) * sin30 - Z" },
+  "evidence": {
+    "sourced": { "stroke": "solid" },
+    "worked out": { "stroke": "dashed", "dasharray": "6 4" },
+    "typed in": { "stroke": "dotted", "dasharray": "1.5 3.5" },
+    "unknown": { "stroke": "hatched", "hatch": "45deg 8px", "value": "—" },
+    "conflict": { "stroke": "double" }
+  },
+  "motion": { "signature": { "duration": 600, "stagger": 70, "easing": "cubic-bezier(.2,.7,.2,1)", "reducedMotion": "snap to end state" } }
+}

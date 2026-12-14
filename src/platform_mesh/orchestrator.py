@@ -1,4 +1,4 @@
-"""Async 5-hop AI Platform Mesh orchestrator with W3C tracing and closed-loop flywheel."""
+"""Async 6-hop AI Platform Mesh orchestrator with W3C tracing and closed-loop flywheel."""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def _extract_sanitized_prompt(trustplane_body: dict[str, Any], fallback: str) ->
 
 
 class MeshOrchestrator:
-    """Executes the 5-hop live HTTP pipeline across the 5 sibling FastAPI services."""
+    """Executes the 6-hop live HTTP pipeline across the 6 sibling FastAPI services."""
 
     def __init__(
         self,
