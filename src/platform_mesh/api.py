@@ -185,6 +185,7 @@ class MeshSessionCreateRequest(BaseModel):
     attention_budget_max: int = Field(default=5, ge=1)
     max_proposals_per_turn: int = Field(default=2, ge=1)
     preferences: dict[str, Any] = Field(default_factory=dict)
+    delegation_chain: list[dict[str, Any]] | str | None = None
 
 
 class MeshSessionTurnRequest(BaseModel):
@@ -201,6 +202,43 @@ class MeshSessionTurnRequest(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     requested_epistemic_label: str | None = None
     proactive_signals: list[dict[str, Any]] = Field(default_factory=list)
+    delegation_chain: list[dict[str, Any]] | str | None = None
+    required_boundary: str | None = None
+
+
+class MeshDelegateRequest(BaseModel):
+    parent_chain: list[dict[str, Any]] | str | None = None
+    parent_token: dict[str, Any] | None = None
+    subject_id: str = Field(..., min_length=1)
+    issuer_id: str | None = None
+    role: str = "finance_analyst"
+    org_id: str = "org-us"
+    allowed_concepts: list[str] = Field(default_factory=list)
+    execution_boundary: Literal[
+        "read_only", "read_and_propose_escalation", "hitl_signed_action"
+    ] = "read_only"
+    max_calls: int = Field(default=5, ge=1)
+    max_depth: int = Field(default=2, ge=0)
+    ttl_seconds: int = Field(default=3600, ge=1)
+    expires_at: str | None = None
+    tool_name: str | None = None
+    tool_arguments: dict[str, Any] = Field(default_factory=dict)
+    concept_id: str | None = None
+    required_boundary: str | None = None
+    verify_with_firewall: bool = False
+
+
+class MeshDelegateVerifyRequest(BaseModel):
+    chain: list[dict[str, Any]] | str
+    concept_id: str | None = None
+    org_id: str | None = None
+    required_boundary: str | None = None
+    consume_call: bool = False
+
+
+class MeshDelegateRevokeRequest(BaseModel):
+    token_id: str = Field(..., min_length=1)
+    reason: str = "revoked_via_mesh"
 
 
 class MeshSessionRevokeRequest(BaseModel):
@@ -570,6 +608,7 @@ def create_app(
                         "/v1/mesh/semantic/",
                         "/v1/mesh/governed-answer",
                         "/v1/mesh/sessions",
+                        "/v1/mesh/delegate",
                     ),
                 ),
                 ledger=orchestrator.semantic_ledger,
@@ -591,6 +630,7 @@ def create_app(
                             "/v1/mesh/semantic/",
                             "/v1/mesh/governed-answer",
                             "/v1/mesh/sessions",
+                            "/v1/mesh/delegate",
                         )
                     ):
                         await self.app(scope, receive, send)
@@ -1792,6 +1832,96 @@ def create_app(
                 "traceparent": trace.traceparent,
                 "X-Request-ID": trace.request_id,
                 "X-Platform-Tenant": auth_ctx.tenant_id,
+            },
+        )
+
+    @app.post("/v1/mesh/delegate")
+    async def delegate_capability(
+        req: MeshDelegateRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.delegate_capability(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(exclude_unset=True),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/delegate/verify")
+    async def verify_delegation(
+        req: MeshDelegateVerifyRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.verify_delegation(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/delegate/revoke")
+    async def revoke_delegation(
+        req: MeshDelegateRevokeRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        status_code, body = await orchestrator.revoke_delegation(
+            auth=auth_ctx,
+            trace=trace,
+            payload=req.model_dump(),
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
             },
         )
 

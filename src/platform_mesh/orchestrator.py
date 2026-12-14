@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import secrets
 import sys
@@ -180,6 +181,7 @@ class MeshOrchestrator:
         self._action_connector: Any | None = None
         self._action_manager: Any | None = None
         self._session_manager: Any | None = None
+        self._delegation_manager: Any | None = None
         self._ed25519_key_pair: Any | None = None
 
     def _get_semantic_ledger(self) -> Any:
@@ -2160,6 +2162,21 @@ class MeshOrchestrator:
 
     # --- Hop 6: Governed Multi-Turn Agent Session Proxy ---
 
+    def _get_delegation_manager(self) -> Any:
+        if self._delegation_manager is None:
+            repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
+            if repo is None:
+                raise RuntimeError(
+                    "semantic-trust-plane repository not found for local delegation fallback."
+                )
+            from semantic_trust_plane.delegation import DelegationManager
+
+            self._delegation_manager = DelegationManager(
+                ledger=self._get_semantic_ledger(),
+                signer=self._get_ed25519_key_pair(),
+            )
+        return self._delegation_manager
+
     def _get_session_manager(self) -> Any:
         if self._session_manager is None:
             repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
@@ -2181,6 +2198,7 @@ class MeshOrchestrator:
                 engine=engine,
                 ledger=ledger,
                 signer=self._get_ed25519_key_pair(),
+                delegation_manager=self._get_delegation_manager(),
             )
         return self._session_manager
 
@@ -2288,6 +2306,7 @@ class MeshOrchestrator:
                 max_proposals_per_turn=int(payload.get("max_proposals_per_turn", 2)),
                 preferences=dict(payload.get("preferences") or {}),
                 traceparent=trace.traceparent,
+                delegation_chain=payload.get("delegation_chain"),
             )
         except (KeyError, PermissionError, ValueError) as exc:
             return self._map_session_exception(exc)
@@ -2459,6 +2478,8 @@ class MeshOrchestrator:
                 requested_epistemic_label=turn_payload.get("requested_epistemic_label"),
                 proactive_signals=turn_payload.get("proactive_signals"),
                 traceparent=trace.traceparent,
+                delegation_chain=turn_payload.get("delegation_chain"),
+                required_boundary=turn_payload.get("required_boundary"),
             )
         except (KeyError, PermissionError, ValueError) as exc:
             return self._map_session_exception(exc)
@@ -2708,3 +2729,425 @@ class MeshOrchestrator:
             trace=trace,
             mode="local_fallback",
         )
+
+    # --- Hop 6 + Hop 1: Cryptographically Attenuated Multi-Agent Delegation ---
+
+    @staticmethod
+    def _extract_violation_code(detail: str) -> str | None:
+        head = detail.split(":", 1)[0].strip()
+        if head and head.replace("_", "").isalnum() and head.upper() == head and "_" in head:
+            return head
+        return None
+
+    @staticmethod
+    def _encode_delegation_chain_header(chain: list[dict[str, Any]]) -> str:
+        raw = json.dumps(chain, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    async def delegate_capability(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Issue or monotonically attenuate a DelegationToken (Hop 6) and optionally verify at Hop 1."""
+        raw_parent = payload.get("parent_chain")
+        if raw_parent is None and payload.get("parent_token") is not None:
+            raw_parent = [payload["parent_token"]]
+        is_attenuation = raw_parent is not None
+
+        token_dict: dict[str, Any] | None = None
+        chain_dicts: list[dict[str, Any]] | None = None
+        hop6_mode = "remote"
+
+        remote_path = "/v1/delegation/attenuate" if is_attenuation else "/v1/delegation/issue"
+        if is_attenuation:
+            remote_body: dict[str, Any] = {
+                "parent_chain": raw_parent,
+                "subject_id": str(payload["subject_id"]),
+            }
+            for field_name in (
+                "allowed_concepts",
+                "org_id",
+                "role",
+                "execution_boundary",
+                "max_calls",
+                "max_depth",
+                "ttl_seconds",
+                "expires_at",
+            ):
+                if field_name in payload and payload[field_name] is not None:
+                    remote_body[field_name] = payload[field_name]
+        else:
+            remote_body = {
+                "issuer_id": str(payload.get("issuer_id") or "orchestrator"),
+                "subject_id": str(payload["subject_id"]),
+                "role": str(payload.get("role", "finance_analyst")),
+                "org_id": str(payload.get("org_id", "org-us")),
+                "allowed_concepts": list(payload.get("allowed_concepts") or []),
+                "execution_boundary": str(payload.get("execution_boundary", "read_only")),
+                "max_calls": int(payload.get("max_calls", 5)),
+                "max_depth": int(payload.get("max_depth", 2)),
+                "ttl_seconds": int(payload.get("ttl_seconds", 3600)),
+            }
+            if payload.get("expires_at") is not None:
+                remote_body["expires_at"] = payload["expires_at"]
+
+        use_local_fallback = False
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}{remote_path}",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=remote_body,
+            )
+            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = self._safe_json(resp)
+                if resp.status_code == 200:
+                    token_dict = dict(body.get("token") or {})
+                    chain_dicts = [dict(item) for item in (body.get("chain") or [])]
+                    hop6_mode = "remote"
+                elif resp.status_code == 403:
+                    detail = str(body.get("detail") or body.get("reason") or "Delegation denied.")
+                    vcode = body.get("violation_code") or self._extract_violation_code(detail)
+                    self.metrics.record_audit_event(auth.tenant_id, "semantic_delegation_blocked")
+                    return 403, {
+                        "status": "DENIED",
+                        "violation_code": vcode,
+                        "detail": detail,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "trace_id": trace.trace_id,
+                        "traceparent": trace.traceparent,
+                        "mode": "remote",
+                    }
+                else:
+                    return resp.status_code, self._enrich_session_envelope(
+                        body,
+                        auth=auth,
+                        trace=trace,
+                        mode="remote",
+                    )
+            else:
+                use_local_fallback = True
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+            use_local_fallback = True
+
+        if use_local_fallback:
+            mgr = self._get_delegation_manager()
+            try:
+                if is_attenuation:
+                    tok, chain_objs = mgr.attenuate_token(
+                        raw_parent,
+                        subject_id=str(payload["subject_id"]),
+                        allowed_concepts=payload.get("allowed_concepts"),
+                        org_id=payload.get("org_id"),
+                        role=payload.get("role"),
+                        execution_boundary=payload.get("execution_boundary"),
+                        max_calls=payload.get("max_calls"),
+                        max_depth=payload.get("max_depth"),
+                        ttl_seconds=payload.get("ttl_seconds"),
+                        expires_at=payload.get("expires_at"),
+                        traceparent=trace.traceparent,
+                    )
+                else:
+                    tok, chain_objs = mgr.issue_root_token(
+                        issuer_id=str(payload.get("issuer_id") or "orchestrator"),
+                        subject_id=str(payload["subject_id"]),
+                        role=str(payload.get("role", "finance_analyst")),
+                        org_id=str(payload.get("org_id", "org-us")),
+                        allowed_concepts=list(payload.get("allowed_concepts") or []),
+                        execution_boundary=payload.get("execution_boundary", "read_only"),
+                        max_calls=int(payload.get("max_calls", 5)),
+                        max_depth=int(payload.get("max_depth", 2)),
+                        ttl_seconds=int(payload.get("ttl_seconds", 3600)),
+                        expires_at=payload.get("expires_at"),
+                        traceparent=trace.traceparent,
+                    )
+            except PermissionError as exc:
+                detail = str(exc)
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_delegation_blocked")
+                return 403, {
+                    "status": "DENIED",
+                    "violation_code": self._extract_violation_code(detail),
+                    "detail": detail,
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "local_fallback",
+                }
+            except ValueError as exc:
+                return 400, {
+                    "status": "INVALID_REQUEST",
+                    "detail": str(exc),
+                    "mesh_hop": "hop-6-semantic-trust-plane",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": "local_fallback",
+                }
+            token_dict = tok.to_dict()
+            chain_dicts = [t.to_dict() for t in chain_objs]
+            hop6_mode = "local_fallback"
+
+        assert token_dict is not None and chain_dicts is not None
+
+        tool_name = payload.get("tool_name")
+        verify_with_firewall = bool(payload.get("verify_with_firewall", False))
+        hop1_checked = bool(tool_name or verify_with_firewall)
+        hop1_authorized: bool | None = None
+        hop1_body: dict[str, Any] | None = None
+
+        if hop1_checked:
+            encoded_chain = self._encode_delegation_chain_header(chain_dicts)
+            hop1_headers = {
+                **trace.propagation_headers(auth.tenant_id),
+                "X-TrustPlane-Delegation-Chain": encoded_chain,
+            }
+            hop1_req: dict[str, Any] = {
+                "tool_name": str(tool_name or "list_okf_concepts"),
+                "arguments": dict(payload.get("tool_arguments") or {}),
+                "delegation_chain": chain_dicts,
+            }
+            if payload.get("concept_id") is not None:
+                hop1_req["concept_id"] = payload["concept_id"]
+            if payload.get("org_id") is not None:
+                hop1_req["org_id"] = payload["org_id"]
+            if payload.get("required_boundary") is not None:
+                hop1_req["required_boundary"] = payload["required_boundary"]
+
+            try:
+                fw_resp = await self._request_with_retry(
+                    "POST",
+                    f"{self.config.trustplane_url}/v1/mcp/authorize",
+                    headers=hop1_headers,
+                    json_body=hop1_req,
+                )
+            except httpx.HTTPError as exc:
+                return 503, {
+                    "status": "FIREWALL_UNAVAILABLE",
+                    "detail": str(exc),
+                    "mesh_hop": "hop-1-trustplane-firewall",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                }
+
+            hop1_body = self._safe_json(fw_resp)
+            if fw_resp.status_code >= 500:
+                return 503, {
+                    "status": "FIREWALL_UNAVAILABLE",
+                    "detail": str(hop1_body.get("detail") or f"Hop 1 firewall returned HTTP {fw_resp.status_code}"),
+                    "mesh_hop": "hop-1-trustplane-firewall",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                }
+            if fw_resp.status_code == 403 or not hop1_body.get("allowed", False):
+                violations = hop1_body.get("violations") or []
+                vcode = None
+                for v in violations:
+                    if isinstance(v, str) and v.startswith("delegation:"):
+                        vcode = v.split(":", 1)[1]
+                        break
+                self.metrics.record_firewall_block(auth.tenant_id, "delegation")
+                self.metrics.record_audit_event(auth.tenant_id, "semantic_delegation_hop1_blocked")
+                return 403, {
+                    "status": "DENIED",
+                    "violation_code": vcode,
+                    "detail": str(
+                        hop1_body.get("reason")
+                        or hop1_body.get("detail")
+                        or "Blocked by Hop 1 TrustPlane Firewall."
+                    ),
+                    "hop1_authorized": False,
+                    "firewall": hop1_body,
+                    "token": token_dict,
+                    "chain": chain_dicts,
+                    "mesh_hop": "hop-1-trustplane-firewall",
+                    "mesh_tenant_id": auth.tenant_id,
+                    "trace_id": trace.trace_id,
+                    "traceparent": trace.traceparent,
+                    "mode": hop6_mode,
+                }
+            hop1_authorized = True
+
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            "semantic_delegation_attenuated" if is_attenuation else "semantic_delegation_issued",
+        )
+        result: dict[str, Any] = {
+            "status": "VERIFIED",
+            "token": token_dict,
+            "chain": chain_dicts,
+            "token_hash": token_dict.get("token_hash"),
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": hop6_mode,
+        }
+        if hop1_checked:
+            result["hop1_authorized"] = hop1_authorized
+            result["firewall"] = hop1_body
+        return 200, result
+
+    async def verify_delegation(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Verify a delegation chain via Hop 6 (/v1/delegation/verify) with local fallback."""
+        verify_body = {
+            "chain": payload["chain"],
+            "concept_id": payload.get("concept_id"),
+            "org_id": payload.get("org_id"),
+            "required_boundary": payload.get("required_boundary"),
+            "consume_call": bool(payload.get("consume_call", False)),
+        }
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/delegation/verify",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=verify_body,
+            )
+            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = self._safe_json(resp)
+                self.metrics.record_audit_event(
+                    auth.tenant_id,
+                    f"semantic_delegation_verify_{str(body.get('status', 'unknown')).lower()}",
+                )
+                return resp.status_code, self._enrich_session_envelope(
+                    body,
+                    auth=auth,
+                    trace=trace,
+                    mode="remote",
+                )
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+
+        mgr = self._get_delegation_manager()
+        res = mgr.verify_chain(
+            payload["chain"],
+            concept_id=payload.get("concept_id"),
+            org_id=payload.get("org_id"),
+            required_boundary=payload.get("required_boundary"),
+            consume_call=bool(payload.get("consume_call", False)),
+            traceparent=trace.traceparent,
+        )
+        self.metrics.record_audit_event(
+            auth.tenant_id,
+            f"semantic_delegation_verify_{str(res.status).lower()}",
+        )
+        return 200, self._enrich_session_envelope(
+            res.to_dict(),
+            auth=auth,
+            trace=trace,
+            mode="local_fallback",
+        )
+
+    async def revoke_delegation(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Revoke a delegation token at Hop 6 and propagate revocation to Hop 1."""
+        token_id = str(payload["token_id"])
+        reason = str(payload.get("reason", "revoked_via_mesh"))
+        revoke_body = {
+            "token_id": token_id,
+            "reason": reason,
+            "revoked_by": auth.tenant_id,
+        }
+
+        hop6_body: dict[str, Any] | None = None
+        hop6_mode = "remote"
+        use_local_fallback = False
+
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.semantic_url}/v1/delegation/revoke",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body=revoke_body,
+            )
+            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = self._safe_json(resp)
+                if resp.status_code >= 400:
+                    return resp.status_code, self._enrich_session_envelope(
+                        body,
+                        auth=auth,
+                        trace=trace,
+                        mode="remote",
+                    )
+                hop6_body = body
+                hop6_mode = "remote"
+            else:
+                use_local_fallback = True
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+            use_local_fallback = True
+
+        if use_local_fallback:
+            mgr = self._get_delegation_manager()
+            try:
+                hop6_body = mgr.revoke_token(
+                    token_id,
+                    reason=reason,
+                    revoked_by=auth.tenant_id,
+                    traceparent=trace.traceparent,
+                )
+            except ValueError as exc:
+                return 400, self._enrich_session_envelope(
+                    {"detail": str(exc)},
+                    auth=auth,
+                    trace=trace,
+                    mode="local_fallback",
+                )
+            hop6_mode = "local_fallback"
+
+        assert hop6_body is not None
+
+        hop1_revoked = False
+        hop1_response: dict[str, Any] | None = None
+        hop1_error: str | None = None
+        try:
+            fw_resp = await self._request_with_retry(
+                "POST",
+                f"{self.config.trustplane_url}/v1/mcp/delegation/revoke",
+                headers=trace.propagation_headers(auth.tenant_id),
+                json_body={"token_id": token_id, "reason": reason},
+            )
+            hop1_response = self._safe_json(fw_resp)
+            hop1_revoked = fw_resp.status_code == 200 and bool(hop1_response.get("revoked", True))
+            if not hop1_revoked:
+                hop1_error = f"HTTP {fw_resp.status_code}: {hop1_response}"
+        except httpx.HTTPError as exc:
+            hop1_error = str(exc)
+
+        self.metrics.record_audit_event(auth.tenant_id, "semantic_delegation_revoked")
+        out: dict[str, Any] = {
+            **hop6_body,
+            "hop1_revoked": hop1_revoked,
+            "mesh_hop": "hop-6-semantic-trust-plane",
+            "mesh_tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "traceparent": trace.traceparent,
+            "mode": hop6_mode,
+        }
+        if hop1_response is not None:
+            out["hop1_response"] = hop1_response
+        if hop1_error is not None:
+            out["hop1_error"] = hop1_error
+        return 200, out
