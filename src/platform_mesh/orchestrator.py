@@ -185,6 +185,25 @@ class MeshOrchestrator:
         self._federation_manager: Any | None = None
         self._ed25519_key_pair: Any | None = None
 
+    def _get_trustplane_client(self) -> Any:
+        _resolve_semantic_trust_plane_repo()
+        from semantic_trust_plane.sdk import AsyncTrustPlaneClient
+
+        return AsyncTrustPlaneClient(
+            base_url=self.config.semantic_url,
+            timeout=self.config.request_timeout_seconds,
+            max_retries=self.config.max_retries,
+            retry_backoff_seconds=self.config.retry_backoff_seconds,
+            client=self._get_client(),
+        )
+
+    @staticmethod
+    def _sdk_error_cls() -> type[Exception]:
+        _resolve_semantic_trust_plane_repo()
+        from semantic_trust_plane.sdk import TrustPlaneError
+
+        return TrustPlaneError
+
     def _get_semantic_ledger(self) -> Any:
         if self._semantic_ledger is None:
             _resolve_semantic_trust_plane_repo()
@@ -1609,16 +1628,32 @@ class MeshOrchestrator:
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
         t0 = time.perf_counter()
-        resp = await self._request_with_retry(
-            "POST",
-            f"{self.config.semantic_url}/v1/query",
-            headers=trace.propagation_headers(auth.tenant_id),
-            json_body=payload,
-        )
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        try:
+            res = await stp.query(
+                concept_id=str(payload["concept_id"]),
+                user_id=str(payload.get("user_id", "alice")),
+                role=str(payload.get("role", "finance_analyst")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                group_by=payload.get("group_by"),
+                filters=payload.get("filters"),
+                requested_fields=payload.get("requested_fields"),
+                requested_epistemic_label=payload.get("requested_epistemic_label"),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            )
+            status_code = 200
+            body = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            body = dict(exc.body)  # type: ignore[attr-defined]
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        body = resp.json()
         self.metrics.record_audit_event(auth.tenant_id, f"semantic_{str(body.get('status', 'unknown')).lower()}")
-        return resp.status_code, {
+        return status_code, {
             **body,
             "mesh_hop": "hop-6-semantic-trust-plane",
             "mesh_tenant_id": auth.tenant_id,
@@ -1633,13 +1668,20 @@ class MeshOrchestrator:
         auth: AuthContext,
         trace: TraceContext,
     ) -> dict[str, Any]:
-        resp = await self._request_with_retry(
-            "GET",
-            f"{self.config.semantic_url}/v1/verify",
-            headers=trace.propagation_headers(auth.tenant_id),
-        )
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        try:
+            res = await stp.verify(
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            )
+            body = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            body = dict(exc.body)  # type: ignore[attr-defined]
         return {
-            **resp.json(),
+            **body,
             "mesh_hop": "hop-6-semantic-trust-plane",
             "traceparent": trace.traceparent,
         }
@@ -1650,13 +1692,20 @@ class MeshOrchestrator:
         auth: AuthContext,
         trace: TraceContext,
     ) -> dict[str, Any]:
-        resp = await self._request_with_retry(
-            "GET",
-            f"{self.config.semantic_url}/v1/eval",
-            headers=trace.propagation_headers(auth.tenant_id),
-        )
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        try:
+            res = await stp.eval_gate(
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            )
+            body = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            body = dict(exc.body)  # type: ignore[attr-defined]
         return {
-            **resp.json(),
+            **body,
             "mesh_hop": "hop-6-semantic-trust-plane",
             "traceparent": trace.traceparent,
         }
@@ -1689,23 +1738,40 @@ class MeshOrchestrator:
 
         sanitized_q = _extract_sanitized_prompt(fw_resp.json(), question)
 
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+
+        async def _query_hop6() -> dict[str, Any]:
+            try:
+                res = await stp.query(
+                    concept_id=str(semantic_payload["concept_id"]),
+                    user_id=str(semantic_payload.get("user_id", "alice")),
+                    role=str(semantic_payload.get("role", "finance_analyst")),
+                    org_id=str(semantic_payload.get("org_id", "org-us")),
+                    allow_cross_org=bool(semantic_payload.get("allow_cross_org", False)),
+                    group_by=semantic_payload.get("group_by"),
+                    filters=semantic_payload.get("filters"),
+                    requested_fields=semantic_payload.get("requested_fields"),
+                    requested_epistemic_label=semantic_payload.get("requested_epistemic_label"),
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
+                )
+                return res.model_dump(exclude_unset=True, by_alias=True)
+            except trust_err_cls as exc:
+                return dict(exc.body)  # type: ignore[attr-defined]
+
         # Hop 3 (VeriCite RAG) + Hop 6 (Semantic Trust Plane) concurrently
-        rag_resp, sem_resp = await asyncio.gather(
+        rag_resp, sem_body = await asyncio.gather(
             self._request_with_retry(
                 "POST",
                 f"{self.config.vericite_url}/v1/query",
                 headers=headers,
                 json_body={"query": sanitized_q, "top_k": self.runtime_policy.get("rag_top_k", 5)},
             ),
-            self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/query",
-                headers=headers,
-                json_body=semantic_payload,
-            ),
+            _query_hop6(),
         )
         rag_body = rag_resp.json()
-        sem_body = sem_resp.json()
 
         # Verify zero-split-brain:
         # 1. If both rag_okf_sha and sem_okf_sha are present, they must match.
@@ -1850,21 +1916,47 @@ class MeshOrchestrator:
     ) -> tuple[int, dict[str, Any]]:
         """Execute a federated cross-domain semantic query via Hop 6 HTTP or local FederatedTrustEngine fallback."""
         t0 = time.perf_counter()
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/federated/query",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=payload,
+            res = await stp.federated_query(
+                sub_queries=payload.get("sub_queries") or [],
+                join_keys=payload.get("join_keys"),
+                join_type=str(payload.get("join_type", "INNER")),
+                user_id=str(payload.get("user_id", "alice")),
+                role=str(payload.get("role", "finance_analyst")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if resp.status_code < 500 and resp.status_code not in (404, 501):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            body = res.model_dump(exclude_unset=True, by_alias=True)
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_federated_{str(body.get('status', 'unknown')).lower()}",
+            )
+            return 200, {
+                **body,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "remote",
+            }
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if status_code < 500 and status_code not in (404, 501):
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                body = resp.json()
+                body = dict(exc.body)  # type: ignore[attr-defined]
                 self.metrics.record_audit_event(
                     auth.tenant_id,
                     f"semantic_federated_{str(body.get('status', 'unknown')).lower()}",
                 )
-                return resp.status_code, {
+                return status_code, {
                     **body,
                     "mesh_hop": "hop-6-semantic-trust-plane",
                     "mesh_tenant_id": auth.tenant_id,
@@ -1947,18 +2039,46 @@ class MeshOrchestrator:
         trace: TraceContext,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/actions/draft",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=payload,
+            res = await stp.actions_draft(
+                concept_id=str(payload["concept_id"]),
+                action_type=str(payload["action_type"]),
+                target_system=str(payload["target_system"]),
+                target_resource_id=str(payload["target_resource_id"]),
+                read_receipt_hash=str(payload["read_receipt_hash"]),
+                proposed_changes=payload.get("proposed_changes"),
+                action_params=payload.get("action_params"),
+                preconditions=payload.get("preconditions"),
+                required_quorum=int(payload.get("required_quorum", 2)),
+                required_roles=payload.get("required_roles"),
+                rationale=str(payload.get("rationale", "")),
+                read_context=payload.get("read_context"),
+                user_id=str(payload.get("user_id", "bob")),
+                role=str(payload.get("role", "supply_chain_ops")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if resp.status_code < 500 and resp.status_code not in (404, 501):
-                body = resp.json()
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_action_draft")
+            return 200, {
+                **res.model_dump(exclude_unset=True, by_alias=True),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mode": "remote",
+            }
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if status_code < 500 and status_code not in (404, 501):
                 self.metrics.record_audit_event(auth.tenant_id, "semantic_action_draft")
-                return resp.status_code, {
-                    **body,
+                return status_code, {
+                    **dict(exc.body),  # type: ignore[attr-defined]
                     "mesh_hop": "hop-6-semantic-trust-plane",
                     "mesh_tenant_id": auth.tenant_id,
                     "trace_id": trace.trace_id,
@@ -2019,18 +2139,37 @@ class MeshOrchestrator:
         contract_id: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/actions/{contract_id}/sign",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=payload,
+            res = await stp.actions_sign(
+                contract_id,
+                signer_id=str(payload["signer_id"]),
+                signer_role=str(payload["signer_role"]),
+                meaning=str(payload["meaning"]),
+                org_id=str(payload.get("org_id", "org-us")),
+                approve=bool(payload.get("approve", True)),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if resp.status_code < 500 and resp.status_code not in (404, 501):
-                body = resp.json()
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_action_sign")
+            return 200, {
+                **res.model_dump(exclude_unset=True, by_alias=True),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mode": "remote",
+            }
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if status_code < 500 and status_code not in (404, 501):
                 self.metrics.record_audit_event(auth.tenant_id, "semantic_action_sign")
-                return resp.status_code, {
-                    **body,
+                return status_code, {
+                    **dict(exc.body),  # type: ignore[attr-defined]
                     "mesh_hop": "hop-6-semantic-trust-plane",
                     "mesh_tenant_id": auth.tenant_id,
                     "trace_id": trace.trace_id,
@@ -2073,18 +2212,32 @@ class MeshOrchestrator:
         payload: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         req_body = dict(payload or {})
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/actions/{contract_id}/execute",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=req_body,
+            res = await stp.actions_execute(
+                contract_id,
+                executed_by=str(req_body.get("executed_by", "mesh-operator")),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if resp.status_code < 500 and resp.status_code not in (404, 501):
-                body = resp.json()
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_action_execute")
+            return 200, {
+                **res.model_dump(exclude_unset=True, by_alias=True),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mode": "remote",
+            }
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if status_code < 500 and status_code not in (404, 501):
                 self.metrics.record_audit_event(auth.tenant_id, "semantic_action_execute")
-                return resp.status_code, {
-                    **body,
+                return status_code, {
+                    **dict(exc.body),  # type: ignore[attr-defined]
                     "mesh_hop": "hop-6-semantic-trust-plane",
                     "mesh_tenant_id": auth.tenant_id,
                     "trace_id": trace.trace_id,
@@ -2121,18 +2274,35 @@ class MeshOrchestrator:
         contract_id: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/actions/{contract_id}/rollback",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=payload,
+            res = await stp.actions_rollback(
+                contract_id,
+                rollback_token=str(payload["rollback_token"]),
+                actor_id=str(payload["actor_id"]),
+                actor_role=str(payload.get("actor_role", "executive")),
+                reason=str(payload.get("reason", "")),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if resp.status_code < 500 and resp.status_code not in (404, 501):
-                body = resp.json()
+            self.metrics.record_audit_event(auth.tenant_id, "semantic_action_rollback")
+            return 200, {
+                **res.model_dump(exclude_unset=True, by_alias=True),
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mode": "remote",
+            }
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if status_code < 500 and status_code not in (404, 501):
                 self.metrics.record_audit_event(auth.tenant_id, "semantic_action_rollback")
-                return resp.status_code, {
-                    **body,
+                return status_code, {
+                    **dict(exc.body),  # type: ignore[attr-defined]
                     "mesh_hop": "hop-6-semantic-trust-plane",
                     "mesh_tenant_id": auth.tenant_id,
                     "trace_id": trace.trace_id,
@@ -2261,16 +2431,59 @@ class MeshOrchestrator:
         trace: TraceContext,
         json_body: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]] | None:
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
         try:
-            resp = await self._request_with_retry(
+            resp = await stp._request(
                 method,
-                f"{self.config.semantic_url}{remote_path}",
-                headers=trace.propagation_headers(auth.tenant_id),
+                remote_path,
                 json_body=json_body,
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=trace.propagation_headers(auth.tenant_id),
             )
-            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
-                return resp.status_code, self._enrich_session_envelope(
-                    self._safe_json(resp),
+            return resp.status_code, self._enrich_session_envelope(
+                self._safe_json(resp),
+                auth=auth,
+                trace=trace,
+                mode="remote",
+            )
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                return status_code, self._enrich_session_envelope(
+                    dict(exc.body),  # type: ignore[attr-defined]
+                    auth=auth,
+                    trace=trace,
+                    mode="remote",
+                )
+        except httpx.HTTPError:
+            if not self._has_local_stp_fallback():
+                raise
+        return None
+
+    async def _call_stp_session_method(
+        self,
+        coro_fn: Any,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+    ) -> tuple[int, dict[str, Any]] | None:
+        trust_err_cls = self._sdk_error_cls()
+        try:
+            res = await coro_fn()
+            body = res.model_dump(exclude_unset=True, by_alias=True) if hasattr(res, "model_dump") else dict(res)
+            return 200, self._enrich_session_envelope(
+                body,
+                auth=auth,
+                trace=trace,
+                mode="remote",
+            )
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                return status_code, self._enrich_session_envelope(
+                    dict(exc.body),  # type: ignore[attr-defined]
                     auth=auth,
                     trace=trace,
                     mode="remote",
@@ -2287,12 +2500,25 @@ class MeshOrchestrator:
         trace: TraceContext,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "POST",
-            "/v1/sessions",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_create(
+                user_id=str(payload.get("user_id", "alice")),
+                role=str(payload.get("role", "finance_analyst")),
+                org_id=str(payload.get("org_id", "org-us")),
+                allow_cross_org=bool(payload.get("allow_cross_org", False)),
+                purpose=str(payload.get("purpose", "analytics")),
+                attention_budget_max=int(payload.get("attention_budget_max", 5)),
+                max_proposals_per_turn=int(payload.get("max_proposals_per_turn", 2)),
+                preferences=dict(payload.get("preferences") or {}),
+                delegation_chain=payload.get("delegation_chain"),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
-            json_body=payload,
         )
         if remote is not None:
             self.metrics.record_audit_event(auth.tenant_id, "semantic_session_create")
@@ -2329,9 +2555,14 @@ class MeshOrchestrator:
         auth: AuthContext,
         trace: TraceContext,
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "GET",
-            "/v1/sessions",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_list(
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
         )
@@ -2354,9 +2585,15 @@ class MeshOrchestrator:
         trace: TraceContext,
         session_id: str,
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "GET",
-            f"/v1/sessions/{session_id}",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_get(
+                session_id,
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
         )
@@ -2446,12 +2683,31 @@ class MeshOrchestrator:
             else:
                 return 503, firewall_unavailable
         else:
-            remote = await self._proxy_session_request(
-                "POST",
-                f"/v1/sessions/{session_id}/turns",
+            stp = self._get_trustplane_client()
+            headers = trace.propagation_headers(auth.tenant_id)
+            remote = await self._call_stp_session_method(
+                lambda: stp.sessions_turn(
+                    session_id,
+                    question=turn_payload.get("question"),
+                    concept_id=turn_payload.get("concept_id"),
+                    user_id=turn_payload.get("user_id"),
+                    role=turn_payload.get("role"),
+                    org_id=turn_payload.get("org_id"),
+                    allow_cross_org=turn_payload.get("allow_cross_org"),
+                    purpose=turn_payload.get("purpose"),
+                    group_by=turn_payload.get("group_by"),
+                    filters=turn_payload.get("filters"),
+                    requested_fields=turn_payload.get("requested_fields"),
+                    requested_epistemic_label=turn_payload.get("requested_epistemic_label"),
+                    proactive_signals=turn_payload.get("proactive_signals"),
+                    delegation_chain=turn_payload.get("delegation_chain"),
+                    required_boundary=turn_payload.get("required_boundary"),
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
+                ),
                 auth=auth,
                 trace=trace,
-                json_body=turn_payload,
             )
             if remote is not None:
                 status_code, body = remote
@@ -2508,12 +2764,21 @@ class MeshOrchestrator:
         payload: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         req_body = dict(payload or {})
-        remote = await self._proxy_session_request(
-            "POST",
-            f"/v1/sessions/{session_id}/revoke",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_revoke(
+                session_id,
+                user_id=req_body.get("user_id"),
+                role=req_body.get("role"),
+                org_id=req_body.get("org_id"),
+                reason=str(req_body.get("reason", "revoked_mid_session")),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
-            json_body=req_body,
         )
         if remote is not None:
             self.metrics.record_audit_event(auth.tenant_id, "semantic_session_revoke")
@@ -2547,12 +2812,31 @@ class MeshOrchestrator:
         session_id: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "POST",
-            f"/v1/sessions/{session_id}/proposals",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_proposal(
+                session_id,
+                concept_id=str(payload["concept_id"]),
+                what_changed=str(payload["what_changed"]),
+                origin=str(payload.get("origin", "ENABLED_SIGNAL")),
+                signal_key=payload.get("signal_key"),
+                source_ref=str(payload.get("source_ref", "manual")),
+                facts=payload.get("facts"),
+                inferences=payload.get("inferences"),
+                next_safe_step=str(
+                    payload.get(
+                        "next_safe_step",
+                        "Review attested metrics and confirm before taking external action.",
+                    )
+                ),
+                target_scope=str(payload.get("target_scope", "")),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
-            json_body=payload,
         )
         if remote is not None:
             self.metrics.record_audit_event(auth.tenant_id, "semantic_session_propose")
@@ -2597,12 +2881,23 @@ class MeshOrchestrator:
         proposal_id: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "POST",
-            f"/v1/sessions/{session_id}/proposals/{proposal_id}/control",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_proposal_control(
+                session_id,
+                proposal_id,
+                str(payload["action"]),
+                actor_id=payload.get("actor_id"),
+                note=payload.get("note"),
+                defer_turns=int(payload.get("defer_turns", 1)),
+                scope=str(payload.get("scope", "signal")),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
-            json_body=payload,
         )
         if remote is not None:
             self.metrics.record_audit_event(
@@ -2643,12 +2938,20 @@ class MeshOrchestrator:
         plane_name: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "POST",
-            f"/v1/sessions/{session_id}/planes/{plane_name}",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        plane_data = payload.get("data", payload)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_attach_plane(
+                session_id,
+                plane_name,
+                data=dict(plane_data or {}),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
-            json_body=payload,
         )
         if remote is not None:
             self.metrics.record_audit_event(
@@ -2679,9 +2982,16 @@ class MeshOrchestrator:
         session_id: str,
         plane_name: str,
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "DELETE",
-            f"/v1/sessions/{session_id}/planes/{plane_name}",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_detach_plane(
+                session_id,
+                plane_name,
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
         )
@@ -2712,9 +3022,15 @@ class MeshOrchestrator:
         trace: TraceContext,
         session_id: str,
     ) -> tuple[int, dict[str, Any]]:
-        remote = await self._proxy_session_request(
-            "GET",
-            f"/v1/sessions/{session_id}/receipts",
+        stp = self._get_trustplane_client()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote = await self._call_stp_session_method(
+            lambda: stp.sessions_receipts(
+                session_id,
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
+            ),
             auth=auth,
             trace=trace,
         )
@@ -2765,7 +3081,6 @@ class MeshOrchestrator:
         chain_dicts: list[dict[str, Any]] | None = None
         hop6_mode = "remote"
 
-        remote_path = "/v1/delegation/attenuate" if is_attenuation else "/v1/delegation/issue"
         if is_attenuation:
             remote_body: dict[str, Any] = {
                 "parent_chain": raw_parent,
@@ -2799,20 +3114,50 @@ class MeshOrchestrator:
                 remote_body["expires_at"] = payload["expires_at"]
 
         use_local_fallback = False
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}{remote_path}",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=remote_body,
-            )
-            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
-                body = self._safe_json(resp)
-                if resp.status_code == 200:
-                    token_dict = dict(body.get("token") or {})
-                    chain_dicts = [dict(item) for item in (body.get("chain") or [])]
-                    hop6_mode = "remote"
-                elif resp.status_code == 403:
+            if is_attenuation:
+                res = await stp.delegation_attenuate(
+                    raw_parent,
+                    str(payload["subject_id"]),
+                    allowed_concepts=remote_body.get("allowed_concepts"),
+                    org_id=remote_body.get("org_id"),
+                    role=remote_body.get("role"),
+                    execution_boundary=remote_body.get("execution_boundary"),
+                    max_calls=remote_body.get("max_calls"),
+                    max_depth=remote_body.get("max_depth"),
+                    ttl_seconds=remote_body.get("ttl_seconds"),
+                    expires_at=remote_body.get("expires_at"),
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
+                )
+            else:
+                res = await stp.delegation_issue(
+                    str(payload["subject_id"]),
+                    issuer_id=str(remote_body["issuer_id"]),
+                    role=str(remote_body["role"]),
+                    org_id=str(remote_body["org_id"]),
+                    allowed_concepts=remote_body["allowed_concepts"],
+                    execution_boundary=str(remote_body["execution_boundary"]),
+                    max_calls=int(remote_body["max_calls"]),
+                    max_depth=int(remote_body["max_depth"]),
+                    ttl_seconds=int(remote_body["ttl_seconds"]),
+                    expires_at=remote_body.get("expires_at"),
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
+                )
+            token_dict = dict(res.token)
+            chain_dicts = [dict(item) for item in res.chain]
+            hop6_mode = "remote"
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = dict(exc.body)  # type: ignore[attr-defined]
+                if status_code == 403:
                     detail = str(body.get("detail") or body.get("reason") or "Delegation denied.")
                     vcode = body.get("violation_code") or self._extract_violation_code(detail)
                     self.metrics.record_audit_event(auth.tenant_id, "semantic_delegation_blocked")
@@ -2826,15 +3171,13 @@ class MeshOrchestrator:
                         "traceparent": trace.traceparent,
                         "mode": "remote",
                     }
-                else:
-                    return resp.status_code, self._enrich_session_envelope(
-                        body,
-                        auth=auth,
-                        trace=trace,
-                        mode="remote",
-                    )
-            else:
-                use_local_fallback = True
+                return status_code, self._enrich_session_envelope(
+                    body,
+                    auth=auth,
+                    trace=trace,
+                    mode="remote",
+                )
+            use_local_fallback = True
         except httpx.HTTPError:
             if not self._has_local_stp_fallback():
                 raise
@@ -3008,27 +3351,40 @@ class MeshOrchestrator:
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
         """Verify a delegation chain via Hop 6 (/v1/delegation/verify) with local fallback."""
-        verify_body = {
-            "chain": payload["chain"],
-            "concept_id": payload.get("concept_id"),
-            "org_id": payload.get("org_id"),
-            "required_boundary": payload.get("required_boundary"),
-            "consume_call": bool(payload.get("consume_call", False)),
-        }
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/delegation/verify",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=verify_body,
+            res = await stp.delegation_verify(
+                payload["chain"],
+                concept_id=payload.get("concept_id"),
+                org_id=payload.get("org_id"),
+                required_boundary=payload.get("required_boundary"),
+                consume_call=bool(payload.get("consume_call", False)),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
-                body = self._safe_json(resp)
+            body = res.model_dump(exclude_unset=True, by_alias=True)
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_delegation_verify_{str(body.get('status', 'unknown')).lower()}",
+            )
+            return 200, self._enrich_session_envelope(
+                body,
+                auth=auth,
+                trace=trace,
+                mode="remote",
+            )
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = dict(exc.body)  # type: ignore[attr-defined]
                 self.metrics.record_audit_event(
                     auth.tenant_id,
                     f"semantic_delegation_verify_{str(body.get('status', 'unknown')).lower()}",
                 )
-                return resp.status_code, self._enrich_session_envelope(
+                return status_code, self._enrich_session_envelope(
                     body,
                     auth=auth,
                     trace=trace,
@@ -3068,36 +3424,36 @@ class MeshOrchestrator:
         """Revoke a delegation token at Hop 6 and propagate revocation to Hop 1."""
         token_id = str(payload["token_id"])
         reason = str(payload.get("reason", "revoked_via_mesh"))
-        revoke_body = {
-            "token_id": token_id,
-            "reason": reason,
-            "revoked_by": auth.tenant_id,
-        }
 
         hop6_body: dict[str, Any] | None = None
         hop6_mode = "remote"
         use_local_fallback = False
 
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/delegation/revoke",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=revoke_body,
+            res = await stp.delegation_revoke(
+                token_id,
+                reason=reason,
+                revoked_by=auth.tenant_id,
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
-                body = self._safe_json(resp)
-                if resp.status_code >= 400:
-                    return resp.status_code, self._enrich_session_envelope(
-                        body,
-                        auth=auth,
-                        trace=trace,
-                        mode="remote",
-                    )
-                hop6_body = body
-                hop6_mode = "remote"
-            else:
-                use_local_fallback = True
+            hop6_body = res.model_dump(exclude_unset=True, by_alias=True)
+            hop6_mode = "remote"
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                body = dict(exc.body)  # type: ignore[attr-defined]
+                return status_code, self._enrich_session_envelope(
+                    body,
+                    auth=auth,
+                    trace=trace,
+                    mode="remote",
+                )
+            use_local_fallback = True
         except httpx.HTTPError:
             if not self._has_local_stp_fallback():
                 raise
@@ -3191,74 +3547,91 @@ class MeshOrchestrator:
         }
 
         t0 = time.perf_counter()
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote_status: int | None = None
+        remote_body_out: dict[str, Any] | None = None
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/compliance/certify",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=remote_body,
+            res = await stp.compliance_certify(
+                frameworks=remote_body["frameworks"],
+                run_eval=remote_body["run_eval"],
+                include_tee=remote_body["include_tee"],
+                include_html_dossier=remote_body["include_html_dossier"],
+                clinical_evidence=remote_body["clinical_evidence"],
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if (resp.status_code < 500 and resp.status_code not in (404, 501)) or not self._has_local_stp_fallback():
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                body = self._safe_json(resp)
-                matrix_dict = body.get("matrix") if isinstance(body.get("matrix"), dict) else None
-                overall_status = body.get("overall_status") or (
-                    matrix_dict.get("overall_status") if matrix_dict else None
-                )
-                verification_dict: dict[str, Any] | None = (
-                    dict(body["verification"])
-                    if isinstance(body.get("verification"), dict)
-                    else None
-                )
-                verified: bool
-                if (
-                    resp.status_code == 200
-                    and body.get("schema") == "semantic-trust-plane.compliance-bundle.v1"
-                    and isinstance(body.get("provenance"), dict)
-                    and matrix_dict is not None
-                ):
-                    try:
-                        _resolve_semantic_trust_plane_repo()
-                        from semantic_trust_plane.compliance_engine import (
-                            verify_compliance_bundle,
-                        )
-
-                        ver = verify_compliance_bundle(
-                            body,
-                            require_provenance=True,
-                            verify_html_zero_cdn=True,
-                        )
-                        verified = ver.valid
-                        verification_dict = ver.to_dict()
-                    except ModuleNotFoundError:
-                        verified = bool(body.get("verified", True))
-                elif resp.status_code == 200:
-                    verified = bool(body.get("verified", True))
-                else:
-                    verified = bool(body.get("verified", False))
-
-                self.metrics.record_audit_event(
-                    auth.tenant_id,
-                    f"semantic_compliance_certify_{str(overall_status or resp.status_code).lower()}",
-                )
-                out: dict[str, Any] = {
-                    **body,
-                    "verified": verified,
-                    "mesh_hop": "hop-6-semantic-trust-plane",
-                    "mesh_tenant_id": auth.tenant_id,
-                    "trace_id": trace.trace_id,
-                    "traceparent": trace.traceparent,
-                    "hop_latency_ms": latency_ms,
-                    "mode": "remote",
-                }
-                if overall_status is not None:
-                    out["overall_status"] = overall_status
-                if verification_dict is not None:
-                    out["verification"] = verification_dict
-                return resp.status_code, out
+            remote_status = 200
+            remote_body_out = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                remote_status = status_code
+                remote_body_out = dict(exc.body)  # type: ignore[attr-defined]
         except httpx.HTTPError:
             if not self._has_local_stp_fallback():
                 raise
+
+        if remote_status is not None and remote_body_out is not None:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            body = remote_body_out
+            matrix_dict = body.get("matrix") if isinstance(body.get("matrix"), dict) else None
+            overall_status = body.get("overall_status") or (
+                matrix_dict.get("overall_status") if matrix_dict else None
+            )
+            verification_dict: dict[str, Any] | None = (
+                dict(body["verification"])
+                if isinstance(body.get("verification"), dict)
+                else None
+            )
+            verified: bool
+            if (
+                remote_status == 200
+                and body.get("schema") == "semantic-trust-plane.compliance-bundle.v1"
+                and isinstance(body.get("provenance"), dict)
+                and matrix_dict is not None
+            ):
+                try:
+                    _resolve_semantic_trust_plane_repo()
+                    from semantic_trust_plane.compliance_engine import (
+                        verify_compliance_bundle,
+                    )
+
+                    ver = verify_compliance_bundle(
+                        body,
+                        require_provenance=True,
+                        verify_html_zero_cdn=True,
+                    )
+                    verified = ver.valid
+                    verification_dict = ver.to_dict()
+                except ModuleNotFoundError:
+                    verified = bool(body.get("verified", True))
+            elif remote_status == 200:
+                verified = bool(body.get("verified", True))
+            else:
+                verified = bool(body.get("verified", False))
+
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_compliance_certify_{str(overall_status or remote_status).lower()}",
+            )
+            out: dict[str, Any] = {
+                **body,
+                "verified": verified,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "remote",
+            }
+            if overall_status is not None:
+                out["overall_status"] = overall_status
+            if verification_dict is not None:
+                out["verification"] = verification_dict
+            return remote_status, out
 
         repo = self._stp_repo or _resolve_semantic_trust_plane_repo()
         if repo is None:
@@ -3386,94 +3759,116 @@ class MeshOrchestrator:
         """Proxy witness/verify-witness to Hop 6 or fall back locally to FederationMeshManager."""
         req_data = dict(payload or {})
         verify_only = bool(req_data.get("verify_only", False))
-        remote_path = "/v1/federation/verify-witness" if verify_only else "/v1/federation/witness"
         remote_body = {
             k: v for k, v in req_data.items() if k not in ("verify_only", "enroll_peer")
         }
 
         t0 = time.perf_counter()
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote_status: int | None = None
+        remote_body_out: dict[str, Any] | None = None
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}{remote_path}",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=remote_body,
-            )
-            if (
-                resp.status_code < 500 and resp.status_code not in (404, 501)
-            ) or not self._has_local_stp_fallback():
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                body = self._safe_json(resp)
-
-                chk_for_local = (
-                    self._extract_checkpoint_candidate(req_data)
-                    if verify_only
-                    else self._extract_checkpoint_candidate(body)
+            if verify_only:
+                chk_arg = self._extract_checkpoint_candidate(remote_body) or remote_body
+                res = await stp.federation_verify_witness(
+                    chk_arg,
+                    trusted_peers=remote_body.get("trusted_peers"),
+                    prior_checkpoints=remote_body.get("prior_checkpoints"),
+                    quorum_required=remote_body.get("quorum_required"),
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
                 )
-                local_ver: dict[str, Any] | None = None
-                if resp.status_code == 200 and chk_for_local is not None:
-                    local_ver = self._verify_witness_locally_if_available(
-                        chk_for_local,
-                        trusted_peers=req_data.get("trusted_peers"),
-                        prior_checkpoints=req_data.get("prior_checkpoints"),
-                        quorum_required=req_data.get("quorum_required"),
-                    )
-
-                out: dict[str, Any] = {
-                    **body,
-                    "mesh_hop": "hop-6-semantic-trust-plane",
-                    "mesh_tenant_id": auth.tenant_id,
-                    "trace_id": trace.trace_id,
-                    "traceparent": trace.traceparent,
-                    "hop_latency_ms": latency_ms,
-                    "mode": "remote",
-                }
-                effective_status = resp.status_code
-                if local_ver is not None:
-                    out["local_verification"] = local_ver
-                    if verify_only:
-                        remote_valid = bool(body.get("valid", False))
-                        combined_valid = remote_valid and bool(local_ver.get("valid", False))
-                        out["valid"] = combined_valid
-                        out["verified"] = combined_valid
-                        if remote_valid and not local_ver.get("valid", False):
-                            out["status"] = local_ver["status"]
-                            out["reason"] = local_ver["reason"]
-                            out["equivocation_detected"] = bool(
-                                local_ver.get("equivocation_detected", False)
-                            )
-                            if "alert" in local_ver:
-                                out["alert"] = local_ver["alert"]
-                    else:
-                        out["verified"] = bool(local_ver.get("valid", False))
-                        if local_ver.get("equivocation_detected"):
-                            effective_status = 409
-                            out["valid"] = False
-                            out["status"] = "EQUIVOCATION_DETECTED"
-                            out["equivocation_detected"] = True
-                            if "alert" in local_ver:
-                                out["alert"] = local_ver["alert"]
-                elif resp.status_code == 409:
-                    out["verified"] = False
-                    out.setdefault("valid", False)
-                    is_equivocation = (
-                        body.get("status") == "EQUIVOCATION_DETECTED"
-                        or "alert" in body
-                    )
-                    out.setdefault("equivocation_detected", is_equivocation)
-                elif resp.status_code >= 400:
-                    out["verified"] = False
-                else:
-                    out["verified"] = bool(body.get("valid", body.get("quorum_met", False)))
-
-                self.metrics.record_audit_event(
-                    auth.tenant_id,
-                    f"semantic_federation_witness_{str(out.get('status', effective_status)).lower()}",
+            else:
+                res = await stp.federation_witness(
+                    payload=remote_body,
+                    traceparent=trace.traceparent,
+                    tenant_id=auth.tenant_id,
+                    headers=headers,
                 )
-                return effective_status, out
+            remote_status = 200
+            remote_body_out = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                remote_status = status_code
+                remote_body_out = dict(exc.body)  # type: ignore[attr-defined]
         except httpx.HTTPError:
             if not self._has_local_stp_fallback():
                 raise
+
+        if remote_status is not None and remote_body_out is not None:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            body = remote_body_out
+
+            chk_for_local = (
+                self._extract_checkpoint_candidate(req_data)
+                if verify_only
+                else self._extract_checkpoint_candidate(body)
+            )
+            local_ver: dict[str, Any] | None = None
+            if remote_status == 200 and chk_for_local is not None:
+                local_ver = self._verify_witness_locally_if_available(
+                    chk_for_local,
+                    trusted_peers=req_data.get("trusted_peers"),
+                    prior_checkpoints=req_data.get("prior_checkpoints"),
+                    quorum_required=req_data.get("quorum_required"),
+                )
+
+            out: dict[str, Any] = {
+                **body,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "remote",
+            }
+            effective_status = remote_status
+            if local_ver is not None:
+                out["local_verification"] = local_ver
+                if verify_only:
+                    remote_valid = bool(body.get("valid", False))
+                    combined_valid = remote_valid and bool(local_ver.get("valid", False))
+                    out["valid"] = combined_valid
+                    out["verified"] = combined_valid
+                    if remote_valid and not local_ver.get("valid", False):
+                        out["status"] = local_ver["status"]
+                        out["reason"] = local_ver["reason"]
+                        out["equivocation_detected"] = bool(
+                            local_ver.get("equivocation_detected", False)
+                        )
+                        if "alert" in local_ver:
+                            out["alert"] = local_ver["alert"]
+                else:
+                    out["verified"] = bool(local_ver.get("valid", False))
+                    if local_ver.get("equivocation_detected"):
+                        effective_status = 409
+                        out["valid"] = False
+                        out["status"] = "EQUIVOCATION_DETECTED"
+                        out["equivocation_detected"] = True
+                        if "alert" in local_ver:
+                            out["alert"] = local_ver["alert"]
+            elif remote_status == 409:
+                out["verified"] = False
+                out.setdefault("valid", False)
+                is_equivocation = (
+                    body.get("status") == "EQUIVOCATION_DETECTED"
+                    or "alert" in body
+                )
+                out.setdefault("equivocation_detected", is_equivocation)
+            elif remote_status >= 400:
+                out["verified"] = False
+            else:
+                out["verified"] = bool(body.get("valid", body.get("quorum_met", False)))
+
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_federation_witness_{str(out.get('status', effective_status)).lower()}",
+            )
+            return effective_status, out
 
         _resolve_semantic_trust_plane_repo()
         from semantic_trust_plane.federation_mesh import (
@@ -3752,27 +4147,77 @@ class MeshOrchestrator:
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Atomically dispatch POST /v1/stream/govern to remote STP or local StreamingSemanticGuard."""
         req_data = dict(payload)
-        upstream_payload = {**req_data, "stream": True}
-        upstream_headers = {
-            **trace.propagation_headers(auth.tenant_id),
-            "Accept": "text/event-stream",
-        }
-        upstream_url = f"{self.config.semantic_url}/v1/stream/govern"
-        client = self._get_client()
+        upstream_headers = trace.propagation_headers(auth.tenant_id)
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
 
         committed_remote = False
+        saw_done = False
+        last_stream_id: str | None = None
+        terminal_status = "COMPLETED"
+        chunk_count = 0
+        last_receipt: dict[str, Any] | None = None
+
+        def _process_remote_event(
+            name: str, raw_obj: dict[str, Any]
+        ) -> tuple[str, dict[str, Any]]:
+            nonlocal saw_done, last_stream_id, terminal_status, chunk_count, last_receipt
+            if name == "done":
+                saw_done = True
+            if raw_obj.get("stream_id"):
+                last_stream_id = str(raw_obj["stream_id"])
+            if name == "chunk":
+                chunk_count += 1
+                if raw_obj.get("action") == "ABORT" and raw_obj.get("abort_status"):
+                    terminal_status = str(raw_obj["abort_status"])
+            elif name == "circuit_breaker" and raw_obj.get("abort_status"):
+                terminal_status = str(raw_obj["abort_status"])
+            elif name == "receipt_checkpoint":
+                if raw_obj.get("status"):
+                    terminal_status = str(raw_obj["status"])
+                ok, ver_msg = self._verify_streaming_receipt_if_available(raw_obj)
+                if ok is not None:
+                    raw_obj = {
+                        **raw_obj,
+                        "verified": ok,
+                        "verification_message": ver_msg,
+                    }
+                last_receipt = raw_obj
+
+            enriched = {
+                **raw_obj,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "mode": "remote",
+            }
+            return name, enriched
+
         try:
-            async with client.stream(
-                "POST",
-                upstream_url,
+            async for ev in stp.astream_govern(
+                chunks=req_data.get("chunks") or [],
+                stream_type=str(req_data.get("stream_type", "token")),
+                stream_id=req_data.get("stream_id"),
+                user_id=str(req_data.get("user_id", "alice")),
+                role=str(req_data.get("role", "finance_analyst")),
+                org_id=str(req_data.get("org_id", "org-us")),
+                allow_cross_org=bool(req_data.get("allow_cross_org", False)),
+                concept_id=req_data.get("concept_id"),
+                execution_boundary=str(req_data.get("execution_boundary", "read_only")),
+                allowed_tool_names=req_data.get("allowed_tool_names") or [],
+                max_chunks=int(req_data.get("max_chunks", 1000)),
+                max_attention_units=req_data.get("max_attention_units"),
+                attention_budget_max=req_data.get("attention_budget_max"),
+                delegation_chain=req_data.get("delegation_chain"),
+                redact_pii=bool(req_data.get("redact_pii", True)),
+                enforce_attestation=bool(req_data.get("enforce_attestation", True)),
+                actuator_bounds=req_data.get("actuator_bounds"),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
                 headers=upstream_headers,
-                json=upstream_payload,
-            ) as resp:
-                if (
-                    resp.status_code >= 500 or resp.status_code in (404, 501)
-                ) and self._has_local_stp_fallback():
-                    pass
-                elif resp.status_code == 200:
+            ):
+                if not committed_remote:
                     committed_remote = True
                     yield (
                         "trace_started",
@@ -3787,150 +4232,91 @@ class MeshOrchestrator:
                             "stream_type": str(req_data.get("stream_type", "token")),
                         },
                     )
+                yield _process_remote_event(ev.event, dict(ev.data))
 
-                    ev_name = "message"
-                    data_lines: list[str] = []
-                    saw_done = False
-                    last_stream_id: str | None = None
-                    terminal_status = "COMPLETED"
-                    chunk_count = 0
-                    last_receipt: dict[str, Any] | None = None
-
-                    def _parse_block(name: str, lines: list[str]) -> tuple[str, dict[str, Any]]:
-                        raw = "\n".join(lines)
-                        try:
-                            parsed = json.loads(raw)
-                            if not isinstance(parsed, dict):
-                                parsed = {"data": parsed}
-                        except Exception:
-                            parsed = {"raw_data": raw}
-                        return name, parsed
-
-                    async def _process_remote_event(
-                        name: str, raw_obj: dict[str, Any]
-                    ) -> tuple[str, dict[str, Any]]:
-                        nonlocal saw_done, last_stream_id, terminal_status, chunk_count, last_receipt
-                        if name == "done":
-                            saw_done = True
-                        if raw_obj.get("stream_id"):
-                            last_stream_id = str(raw_obj["stream_id"])
-                        if name == "chunk":
-                            chunk_count += 1
-                            if raw_obj.get("action") == "ABORT" and raw_obj.get("abort_status"):
-                                terminal_status = str(raw_obj["abort_status"])
-                        elif name == "circuit_breaker" and raw_obj.get("abort_status"):
-                            terminal_status = str(raw_obj["abort_status"])
-                        elif name == "receipt_checkpoint":
-                            if raw_obj.get("status"):
-                                terminal_status = str(raw_obj["status"])
-                            ok, ver_msg = self._verify_streaming_receipt_if_available(raw_obj)
-                            if ok is not None:
-                                raw_obj = {
-                                    **raw_obj,
-                                    "verified": ok,
-                                    "verification_message": ver_msg,
-                                }
-                            last_receipt = raw_obj
-
-                        enriched = {
-                            **raw_obj,
-                            "trace_id": trace.trace_id,
-                            "traceparent": trace.traceparent,
-                            "mesh_hop": "hop-6-semantic-trust-plane",
-                            "mesh_tenant_id": auth.tenant_id,
-                            "mode": "remote",
-                        }
-                        return name, enriched
-
-                    async for line in resp.aiter_lines():
-                        if line == "":
-                            if data_lines:
-                                name, obj = _parse_block(ev_name, data_lines)
-                                yield await _process_remote_event(name, obj)
-                            ev_name = "message"
-                            data_lines = []
-                            continue
-                        if line.startswith(":"):
-                            continue
-                        if line.startswith("event:"):
-                            ev_name = line[6:].strip() or "message"
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip())
-
-                    if data_lines:
-                        name, obj = _parse_block(ev_name, data_lines)
-                        yield await _process_remote_event(name, obj)
-
-                    self.metrics.record_audit_event(
-                        auth.tenant_id,
-                        f"semantic_stream_{terminal_status.lower()}",
-                    )
-                    if not saw_done:
-                        yield (
-                            "done",
-                            {
-                                "stream_id": last_stream_id,
-                                "stream_type": str(req_data.get("stream_type", "token")),
-                                "status": terminal_status,
-                                "chunk_count": chunk_count,
-                                "receipt": last_receipt,
-                                "trace_id": trace.trace_id,
-                                "request_id": trace.request_id,
-                                "traceparent": trace.traceparent,
-                                "mesh_hop": "hop-6-semantic-trust-plane",
-                                "mesh_tenant_id": auth.tenant_id,
-                                "mode": "remote",
-                            },
-                        )
-                    return
-                else:
-                    raw_err = await resp.aread()
-                    try:
-                        err_json = json.loads(raw_err.decode("utf-8"))
-                        if not isinstance(err_json, dict):
-                            err_json = {"detail": err_json}
-                    except Exception:
-                        err_json = {"detail": raw_err.decode("utf-8", errors="replace")}
-                    committed_remote = True
-                    yield (
-                        "trace_started",
-                        {
-                            "trace_id": trace.trace_id,
-                            "request_id": trace.request_id,
-                            "traceparent": trace.traceparent,
-                            "tenant_id": auth.tenant_id,
-                            "mesh_hop": "hop-6-semantic-trust-plane",
-                            "mesh_tenant_id": auth.tenant_id,
-                            "mode": "remote",
-                            "stream_type": str(req_data.get("stream_type", "token")),
-                        },
-                    )
-                    yield (
-                        "error",
-                        {
-                            "status_code": resp.status_code,
-                            **err_json,
-                            "trace_id": trace.trace_id,
-                            "traceparent": trace.traceparent,
-                            "mesh_hop": "hop-6-semantic-trust-plane",
-                            "mesh_tenant_id": auth.tenant_id,
-                            "mode": "remote",
-                        },
-                    )
-                    yield (
-                        "done",
-                        {
-                            "status": "ERROR",
-                            "status_code": resp.status_code,
-                            "trace_id": trace.trace_id,
-                            "request_id": trace.request_id,
-                            "traceparent": trace.traceparent,
-                            "mesh_hop": "hop-6-semantic-trust-plane",
-                            "mesh_tenant_id": auth.tenant_id,
-                            "mode": "remote",
-                        },
-                    )
-                    return
+            if not committed_remote:
+                committed_remote = True
+                yield (
+                    "trace_started",
+                    {
+                        "trace_id": trace.trace_id,
+                        "request_id": trace.request_id,
+                        "traceparent": trace.traceparent,
+                        "tenant_id": auth.tenant_id,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "remote",
+                        "stream_type": str(req_data.get("stream_type", "token")),
+                    },
+                )
+            self.metrics.record_audit_event(
+                auth.tenant_id,
+                f"semantic_stream_{terminal_status.lower()}",
+            )
+            if not saw_done:
+                yield (
+                    "done",
+                    {
+                        "stream_id": last_stream_id,
+                        "stream_type": str(req_data.get("stream_type", "token")),
+                        "status": terminal_status,
+                        "chunk_count": chunk_count,
+                        "receipt": last_receipt,
+                        "trace_id": trace.trace_id,
+                        "request_id": trace.request_id,
+                        "traceparent": trace.traceparent,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "remote",
+                    },
+                )
+            return
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code >= 500 or status_code in (404, 501)) and self._has_local_stp_fallback():
+                pass
+            else:
+                err_json = dict(exc.body)  # type: ignore[attr-defined]
+                committed_remote = True
+                yield (
+                    "trace_started",
+                    {
+                        "trace_id": trace.trace_id,
+                        "request_id": trace.request_id,
+                        "traceparent": trace.traceparent,
+                        "tenant_id": auth.tenant_id,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "remote",
+                        "stream_type": str(req_data.get("stream_type", "token")),
+                    },
+                )
+                yield (
+                    "error",
+                    {
+                        "status_code": status_code,
+                        **err_json,
+                        "trace_id": trace.trace_id,
+                        "traceparent": trace.traceparent,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "remote",
+                    },
+                )
+                yield (
+                    "done",
+                    {
+                        "status": "ERROR",
+                        "status_code": status_code,
+                        "trace_id": trace.trace_id,
+                        "request_id": trace.request_id,
+                        "traceparent": trace.traceparent,
+                        "mesh_hop": "hop-6-semantic-trust-plane",
+                        "mesh_tenant_id": auth.tenant_id,
+                        "mode": "remote",
+                    },
+                )
+                return
         except httpx.HTTPError:
             if committed_remote or not self._has_local_stp_fallback():
                 raise
@@ -4047,36 +4433,63 @@ class MeshOrchestrator:
         """Non-SSE JSON execution of POST /v1/stream/govern with remote proxy + local fallback."""
         req_data = {**payload, "stream": False}
         t0 = time.perf_counter()
+        stp = self._get_trustplane_client()
+        trust_err_cls = self._sdk_error_cls()
+        headers = trace.propagation_headers(auth.tenant_id)
+        remote_status: int | None = None
+        remote_body_out: dict[str, Any] | None = None
         try:
-            resp = await self._request_with_retry(
-                "POST",
-                f"{self.config.semantic_url}/v1/stream/govern",
-                headers=trace.propagation_headers(auth.tenant_id),
-                json_body=req_data,
+            res = await stp.astream_govern_sync(
+                chunks=req_data.get("chunks") or [],
+                stream_type=str(req_data.get("stream_type", "token")),
+                stream_id=req_data.get("stream_id"),
+                user_id=str(req_data.get("user_id", "alice")),
+                role=str(req_data.get("role", "finance_analyst")),
+                org_id=str(req_data.get("org_id", "org-us")),
+                allow_cross_org=bool(req_data.get("allow_cross_org", False)),
+                concept_id=req_data.get("concept_id"),
+                execution_boundary=str(req_data.get("execution_boundary", "read_only")),
+                allowed_tool_names=req_data.get("allowed_tool_names") or [],
+                max_chunks=int(req_data.get("max_chunks", 1000)),
+                max_attention_units=req_data.get("max_attention_units"),
+                attention_budget_max=req_data.get("attention_budget_max"),
+                delegation_chain=req_data.get("delegation_chain"),
+                redact_pii=bool(req_data.get("redact_pii", True)),
+                enforce_attestation=bool(req_data.get("enforce_attestation", True)),
+                actuator_bounds=req_data.get("actuator_bounds"),
+                traceparent=trace.traceparent,
+                tenant_id=auth.tenant_id,
+                headers=headers,
             )
-            if (
-                resp.status_code < 500 and resp.status_code not in (404, 501)
-            ) or not self._has_local_stp_fallback():
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                body = self._safe_json(resp)
-                receipt_dict = body.get("receipt") if isinstance(body.get("receipt"), dict) else None
-                ok, ver_msg = self._verify_streaming_receipt_if_available(receipt_dict)
-                out = {
-                    **body,
-                    "mesh_hop": "hop-6-semantic-trust-plane",
-                    "mesh_tenant_id": auth.tenant_id,
-                    "trace_id": trace.trace_id,
-                    "traceparent": trace.traceparent,
-                    "hop_latency_ms": latency_ms,
-                    "mode": "remote",
-                }
-                if ok is not None:
-                    out["verified"] = ok
-                    out["verification_message"] = ver_msg
-                return resp.status_code, out
+            remote_status = 200
+            remote_body_out = res.model_dump(exclude_unset=True, by_alias=True)
+        except trust_err_cls as exc:
+            status_code = exc.status_code  # type: ignore[attr-defined]
+            if (status_code < 500 and status_code not in (404, 501)) or not self._has_local_stp_fallback():
+                remote_status = status_code
+                remote_body_out = dict(exc.body)  # type: ignore[attr-defined]
         except httpx.HTTPError:
             if not self._has_local_stp_fallback():
                 raise
+
+        if remote_status is not None and remote_body_out is not None:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            body = remote_body_out
+            receipt_dict = body.get("receipt") if isinstance(body.get("receipt"), dict) else None
+            ok, ver_msg = self._verify_streaming_receipt_if_available(receipt_dict)
+            out = {
+                **body,
+                "mesh_hop": "hop-6-semantic-trust-plane",
+                "mesh_tenant_id": auth.tenant_id,
+                "trace_id": trace.trace_id,
+                "traceparent": trace.traceparent,
+                "hop_latency_ms": latency_ms,
+                "mode": "remote",
+            }
+            if ok is not None:
+                out["verified"] = ok
+                out["verification_message"] = ver_msg
+            return remote_status, out
 
         guard = self._build_local_stream_guard(trace=trace, payload=req_data)
         chunks_out: list[dict[str, Any]] = []
