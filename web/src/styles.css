@@ -681,6 +681,83 @@ pre,
   margin: 8px 0 0;
 }
 
+/* Collapsible disclosures (Upload Your Own Document & BYOK Model Source) */
+.disclosure-box {
+  margin-top: 12px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--sand);
+  overflow: hidden;
+}
+
+.disclosure-toggle {
+  appearance: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  background: transparent;
+  color: var(--ink);
+  border: 0;
+  font-family: var(--font-label);
+  font-weight: 600;
+  font-size: 15px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.disclosure-toggle:hover {
+  background: var(--paper);
+}
+
+.disclosure-body {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-label {
+  font-family: var(--font-label);
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.field-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+}
+
+.field-input:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
 /* Step 3 — Stress Test Levers & Clickable Metric Tiles */
 .stress-grid {
   display: grid;

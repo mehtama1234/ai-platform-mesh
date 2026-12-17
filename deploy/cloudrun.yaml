@@ -41,6 +41,8 @@ spec:
               value: "8000"
             - name: PLATFORM_MESH_DEMO_MODE
               value: "true"
+            - name: PLATFORM_MESH_MODE
+              value: "embedded"
             - name: PLATFORM_MESH_JWT_SECRET
               valueFrom:
                 secretKeyRef:

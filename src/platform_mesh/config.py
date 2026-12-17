@@ -58,6 +58,7 @@ class MeshConfig:
     dataforge_url: str = "http://127.0.0.1:8005"
     semantic_url: str = "http://127.0.0.1:8006"
     primary_upstream_url: str | None = None
+    mesh_mode: str = "http"
 
     database_url: str = "sqlite:///platform_mesh.sqlite"
     jwt_secret: str = "platform-mesh-dev-jwt-secret-rotate-in-prod"
@@ -102,6 +103,7 @@ class MeshConfig:
             primary_upstream_url=(
                 os.getenv("PRIMARY_UPSTREAM_URL", "").rstrip("/") or None
             ),
+            mesh_mode=(os.getenv("PLATFORM_MESH_MODE", "http").strip().lower() or "http"),
             database_url=os.getenv("DATABASE_URL", "sqlite:///platform_mesh.sqlite"),
             jwt_secret=os.getenv(
                 "PLATFORM_MESH_JWT_SECRET", "platform-mesh-dev-jwt-secret-rotate-in-prod"

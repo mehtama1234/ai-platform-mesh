@@ -25,6 +25,8 @@ services:
         value: "8000"
       - key: PLATFORM_MESH_DEMO_MODE
         value: "true"
+      - key: PLATFORM_MESH_MODE
+        value: "embedded"
       - key: PLATFORM_MESH_JWT_SECRET
         generateValue: true
       - key: DATABASE_URL

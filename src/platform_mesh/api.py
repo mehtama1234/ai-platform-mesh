@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,6 +33,8 @@ from platform_mesh.orchestrator import (
 from platform_mesh.storage import MeshStore
 from platform_mesh.tracing import StructuredJsonLogger, parse_or_create_trace
 
+mimetypes.add_type("font/woff2", ".woff2")
+
 
 class TokenRequest(BaseModel):
     api_key: str = Field(..., min_length=4)
@@ -47,6 +50,12 @@ class ExecuteRequest(BaseModel):
     vitals: dict[str, Any] | None = None
     inferlens_tier: str | None = None
     inferlens_priority: str | None = None
+
+
+class IngestDocumentRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=1)
+    filename: str = Field(default="uploaded.txt", min_length=1, max_length=200)
 
 
 class FlywheelRequest(BaseModel):
@@ -605,6 +614,7 @@ def create_app(
     config: MeshConfig | None = None,
     *,
     http_client: httpx.AsyncClient | None = None,
+    external_llm_transport: httpx.AsyncBaseTransport | None = None,
     trust_middleware: Any = None,
 ) -> FastAPI:
     """Create and wire the AI Platform Mesh FastAPI application."""
@@ -624,6 +634,7 @@ def create_app(
         store=store,
         logger=logger,
         client=http_client,
+        external_llm_transport=external_llm_transport,
     )
 
     @asynccontextmanager
@@ -815,6 +826,7 @@ def create_app(
             "status": "ok",
             "service": "ai-platform-mesh",
             "version": __version__,
+            "mesh_mode": cfg.mesh_mode,
         }
 
     @app.get("/v1/mesh/health")
@@ -850,12 +862,27 @@ def create_app(
         authorization: str | None = Header(default=None),
         traceparent: str | None = Header(default=None),
         x_request_id: str | None = Header(default=None),
+        x_upstream_provider: str | None = Header(default=None),
+        x_upstream_model: str | None = Header(default=None),
+        x_upstream_base_url: str | None = Header(default=None),
+        x_upstream_api_key: str | None = Header(default=None),
     ) -> JSONResponse:
         auth_ctx, remaining = authenticator.authenticate(
             x_api_key=x_api_key,
             authorization=authorization,
             workflow=req.workflow,
         )
+        try:
+            orchestrator._resolve_upstream_config(
+                upstream_provider=x_upstream_provider,
+                upstream_model=x_upstream_model,
+                upstream_base_url=x_upstream_base_url,
+                upstream_api_key=x_upstream_api_key,
+                fallback_model=req.model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
         result = await orchestrator.execute_pipeline(
             auth=auth_ctx,
@@ -867,6 +894,10 @@ def create_app(
             vitals=req.vitals,
             inferlens_tier=req.inferlens_tier,
             inferlens_priority=req.inferlens_priority,
+            upstream_provider=x_upstream_provider,
+            upstream_model=x_upstream_model,
+            upstream_base_url=x_upstream_base_url,
+            upstream_api_key=x_upstream_api_key,
         )
         return JSONResponse(
             status_code=result["status_code"],
@@ -886,12 +917,27 @@ def create_app(
         authorization: str | None = Header(default=None),
         traceparent: str | None = Header(default=None),
         x_request_id: str | None = Header(default=None),
+        x_upstream_provider: str | None = Header(default=None),
+        x_upstream_model: str | None = Header(default=None),
+        x_upstream_base_url: str | None = Header(default=None),
+        x_upstream_api_key: str | None = Header(default=None),
     ) -> StreamingResponse:
         auth_ctx, remaining = authenticator.authenticate(
             x_api_key=x_api_key,
             authorization=authorization,
             workflow=req.workflow,
         )
+        try:
+            orchestrator._resolve_upstream_config(
+                upstream_provider=x_upstream_provider,
+                upstream_model=x_upstream_model,
+                upstream_base_url=x_upstream_base_url,
+                upstream_api_key=x_upstream_api_key,
+                fallback_model=req.model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
 
         async def _event_gen() -> AsyncIterator[str]:
@@ -905,6 +951,10 @@ def create_app(
                 vitals=req.vitals,
                 inferlens_tier=req.inferlens_tier,
                 inferlens_priority=req.inferlens_priority,
+                upstream_provider=x_upstream_provider,
+                upstream_model=x_upstream_model,
+                upstream_base_url=x_upstream_base_url,
+                upstream_api_key=x_upstream_api_key,
             ):
                 yield _sse_frame(event_name, payload)
 
@@ -914,6 +964,43 @@ def create_app(
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/ingest")
+    async def ingest_mesh_document(
+        req: IngestDocumentRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="rag",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        try:
+            result = await orchestrator.ingest_document(
+                auth=auth_ctx,
+                trace=trace,
+                title=req.title,
+                content=req.content,
+                filename=req.filename,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse(
+            status_code=200,
+            content=result,
+            headers={
                 "traceparent": trace.traceparent,
                 "X-Request-ID": trace.request_id,
                 "X-Platform-Tenant": auth_ctx.tenant_id,
@@ -1276,6 +1363,33 @@ def create_app(
         if trace_obj is None:
             raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
         return trace_obj
+
+    @app.get("/v1/mesh/traces/{trace_id}/receipt")
+    async def get_trace_receipt(
+        trace_id: str,
+        format: Literal["json", "html"] = Query(default="json"),
+        download: bool = Query(default=False),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        api_key: str | None = Query(default=None),
+    ) -> Response:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key or api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace_obj = store.get_trace(auth_ctx.tenant_id, trace_id)
+        if trace_obj is None:
+            raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
+        receipt = orchestrator.build_trace_receipt(trace_obj)
+        safe_id = Path(trace_id).name
+        headers: dict[str, str] = {}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="proof-receipt-{safe_id}.{format}"'
+        if format == "html":
+            html_doc = orchestrator.render_receipt_html(receipt)
+            return HTMLResponse(content=html_doc, headers=headers)
+        return JSONResponse(content=receipt, headers=headers)
 
     @app.post("/v1/mesh/semantic/query")
     async def semantic_query(

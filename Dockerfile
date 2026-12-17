@@ -5,10 +5,12 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PLATFORM_MESH_HOST=0.0.0.0 \
-    PLATFORM_MESH_PORT=8080
+    PLATFORM_MESH_PORT=8080 \
+    PLATFORM_MESH_MODE=embedded
 
 COPY pyproject.toml README.md ./
 COPY migrations ./migrations
+COPY static ./static
 COPY src ./src
 
 RUN pip install --no-cache-dir --upgrade pip \

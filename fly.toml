@@ -15,6 +15,7 @@ primary_region = "iad"
   PLATFORM_MESH_PORT = "8000"
   PORT = "8000"
   PLATFORM_MESH_DEMO_MODE = "true"
+  PLATFORM_MESH_MODE = "embedded"
   DATABASE_URL = "sqlite:////tmp/platform_mesh.sqlite"
 
 [http_service]

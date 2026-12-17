@@ -115,6 +115,17 @@ export interface SseEvent {
   data: Record<string, unknown>;
 }
 
+export interface IngestResponse {
+  doc_id: string;
+  title: string;
+  filename: string;
+  chunks_indexed: number;
+  sha256: string;
+  tenant_id: string;
+  trace_id: string;
+  latency_ms?: number;
+}
+
 export interface RoleSignoffItem {
   role_id: 'security_reviewer' | 'clinical_lead' | 'compliance_officer';
   role_label: string;
@@ -198,7 +209,8 @@ export async function consumeSsePost(
   path: string,
   apiKey: string,
   body: Record<string, unknown>,
-  onEvent: (ev: SseEvent) => void
+  onEvent: (ev: SseEvent) => void,
+  extraHeaders?: Record<string, string>
 ): Promise<void> {
   const resp = await fetch(path, {
     method: 'POST',
@@ -206,6 +218,7 @@ export async function consumeSsePost(
       'Content-Type': 'application/json',
       'X-API-Key': apiKey,
       Accept: 'text/event-stream',
+      ...(extraHeaders || {}),
     },
     body: JSON.stringify(body),
   });

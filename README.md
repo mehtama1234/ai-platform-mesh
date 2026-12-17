@@ -55,7 +55,7 @@ Verified locally via `scripts/chaos_load_test.py` (`mode: local_live_6service_me
 Compiled zero-CDN React 18 + TypeScript + Vite SPA bundling local `.woff2` fonts (`Fraunces`, `Source Serif 4`, `IBM Plex Sans Condensed`) and `RevealPair` from `@mehtama1234/signal-desk-ui` v0.5.0 directly into `static/assets/`. Designed strictly around the **Premium "WOW" & Clarity Playbook**: warm archival ink-and-paper (`#f3ede2` / `#fbf7f0`) and warm charcoal dark (`#191614` / `#221e1b`), **zero green anywhere** (state communicated via solid/dashed/double-rule/hatched line language), **one rust focal mark (`#9a4a22`) per screen**, a slim `48px` single-line top bar with a live **`Plain words ↔ Technical codes`** toggle, and 4 human-centered steps:
 
 1. **1. Overview (`Step 1 of 4`)**: `Fraunces` italic-turn headline, 3-sentence layman pitch, live 6-station readiness plate, interactive **Before ↔ After Wipe (`RevealPair`)** comparing unguarded AI against the 5-gate mesh, and an explicit **"What this does not show"** scope boundary box.
-2. **2. Try Live (`Step 2 of 4`)**: Hand-crafted architectural cutaway SVG of the 5 sequential checking chambers (`Safety Door → Traffic Router → Source Checker → Human Review Vault → Learning Loop`) with 45° diagonal hatching for unrun chambers, solid/double-rule states, clickable HTML leader pins (`≥ 14px`), and live SSE streaming (`POST /v1/mesh/execute/stream`).
+2. **2. Try Live (`Step 2 of 4`)**: Hand-crafted architectural cutaway SVG of the 5 sequential checking chambers (`Safety Door → Traffic Router → Source Checker → Human Review Vault → Learning Loop`) with 45° diagonal hatching for unrun chambers, solid/double-rule states, clickable HTML leader pins (`≥ 14px`), live SSE streaming (`POST /v1/mesh/execute/stream`), collapsible **"Test with your own document"** upload (`POST /v1/mesh/ingest`), collapsible **BYOK external model toggle** (`OpenAI`, `Anthropic`, `Gemini`, `Ollama` with in-memory-only API key handling), and 1-click **Download Proof Receipt** (JSON/HTML with SHA-256 integrity digest).
 3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode).
 4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, and closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure.
 
@@ -116,7 +116,9 @@ Wires all 6 services + PostgreSQL 16 (with healthcheck and `migrations/001_init.
 docker compose up --build
 ```
 
-### 3. 1-Command Public Cloud Deployment (Fly.io · Render · Cloud Run)
+### 3. 1-Command Public Cloud Deployment (Single-Container Embedded Mode: Fly.io · Render · Cloud Run)
+
+Set `PLATFORM_MESH_MODE=embedded` (configured by default in `Dockerfile`, [fly.toml](fly.toml), [render.yaml](render.yaml), and [deploy/cloudrun.yaml](deploy/cloudrun.yaml)) to run all five downstream services in-process via `httpx.ASGITransport` inside a single container with zero external network hops (keep `PLATFORM_MESH_MODE=http` for multi-container `docker-compose.yml`).
 
 Ready-to-deploy manifests are included for three managed container platforms, all wired to port `8000` with `/health` probes:
 
@@ -147,8 +149,10 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `GET /v1/mesh/overview` | Public | Plain-English overview, 6-service readiness, `"what_this_does_not_show"` boundaries, and Before/After wipe payload |
 | `GET /v1/mesh/signoffs/{case_id}` & `POST .../stamp` | `X-API-Key` or `Bearer` JWT | Inspect and stamp the 3 independent human review roles (`security_reviewer`, `clinical_lead`, `compliance_officer`) with Merkle vault sync |
 | `POST /v1/auth/token` | API Key in body | Mint an HMAC-SHA256 JWT (`Bearer` token) scoped to a tenant |
-| `POST /v1/mesh/execute` | `X-API-Key` or `Bearer` JWT | Execute multi-hop pipeline (`workflow`: `rag`, `clinical`, or `chat`) with W3C `traceparent` |
-| `POST /v1/mesh/execute/stream` | `X-API-Key` or `Bearer` JWT | Real-time hop-by-hop SSE execution stream (`trace_started`, `hop_*`, `firewall_blocked`, `failover_triggered`, `citation_verified`, `abstention_triggered`, `audit_sealed`, `done`) |
+| `POST /v1/mesh/execute` | `X-API-Key` or `Bearer` JWT | Execute multi-hop pipeline (`workflow`: `rag`, `clinical`, or `chat`) with W3C `traceparent` and optional BYOK headers (`X-Upstream-Provider`, `X-Upstream-Model`, `X-Upstream-Base-URL`, `X-Upstream-API-Key` — key is never logged or persisted) |
+| `POST /v1/mesh/execute/stream` | `X-API-Key` or `Bearer` JWT | Real-time hop-by-hop SSE execution stream (`trace_started`, `hop_*`, `firewall_blocked`, `failover_triggered`, `citation_verified`, `abstention_triggered`, `audit_sealed`, `done`) with optional BYOK headers |
+| `POST /v1/mesh/ingest` | `X-API-Key` or `Bearer` JWT | Upload a custom `.txt`/`.md` document (up to 500 KB) into VeriCite RAG / embedded SQLite FTS5 index for immediate live citation |
+| `GET /v1/mesh/traces/{trace_id}/receipt` | `X-API-Key` or `Bearer` JWT | Export a self-contained SHA-256 signed proof receipt (`?format=json\|html`, `?download=1`) with hop timings, citations, PHI redaction count, `model_source`, and `"what_this_does_not_show"` boundaries |
 | `POST /v1/mesh/chaos/upstream` & `GET /v1/mesh/chaos/state` | `X-API-Key` or `Bearer` JWT | Toggle live primary upstream HTTP 503 fault injection and inspect InferLens failover telemetry |
 | `POST /v1/mesh/chaos/burst` | `X-API-Key` or `Bearer` JWT | Run N concurrent mesh requests and report served/dropped counts, failovers, backend split, and p50/p95 latency |
 | `GET/POST /v1/mesh/policy` | `X-API-Key` or `Bearer` JWT | Inspect and update live runtime policy thresholds (`rag_top_k`, `abstain_on_low_support`, `firewall_mode`, `clinical_escalate_red_flags`) |

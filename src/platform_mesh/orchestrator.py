@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import html
 import json
 import os
 import secrets
@@ -51,6 +52,22 @@ def _resolve_semantic_trust_plane_repo() -> Path | None:
 _STP_REPO_ROOT = _resolve_semantic_trust_plane_repo()
 
 _MOCK_PREFIX = "Received sanitized prompt: "
+
+_MAX_INGEST_BYTES = 500 * 1024  # 500 KB
+
+_EXTERNAL_PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
+    "openai": ("https://api.openai.com", "gpt-4o-mini"),
+    "anthropic": ("https://api.anthropic.com", "claude-3-5-haiku-latest"),
+    "gemini": ("https://generativelanguage.googleapis.com", "gemini-2.0-flash"),
+    "ollama": ("http://localhost:11434", "llama3.2"),
+}
+
+_WHAT_THIS_DOES_NOT_SHOW: tuple[str, ...] = (
+    "Computer checks do not replace licensed physicians, security officers, or legal compliance review.",
+    "The learning loop runs a small CPU preference check to verify data hygiene, not a full GPU model fine-tune.",
+    "Local chaos tests simulate a primary server 503 outage in-process and do not test regional cloud network partitions.",
+    "The receipt_sha256 digest verifies tamper-evidence of this document; it is an unkeyed integrity hash rather than a third-party CA signature.",
+)
 
 # Baseline clean seed + holdout preference pairs so flywheel DPO sweeps work
 # deterministically even when only 1-3 new clinician overrides have arrived.
@@ -154,6 +171,7 @@ class MeshOrchestrator:
         store: MeshStore,
         logger: StructuredJsonLogger | None = None,
         client: httpx.AsyncClient | None = None,
+        external_llm_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.config = config
         self.metrics = metrics
@@ -161,6 +179,7 @@ class MeshOrchestrator:
         self.logger = logger or StructuredJsonLogger()
         self._external_client = client
         self._client: httpx.AsyncClient | None = client
+        self._external_llm_transport = external_llm_transport
         self._known_inferlens_failovers = 0
         self._failover_lock = asyncio.Lock()
         self.chaos_state: dict[str, Any] = {
@@ -265,10 +284,15 @@ class MeshOrchestrator:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=self.config.request_timeout_seconds,
-                trust_env=False,
-            )
+            if self.config.mesh_mode == "embedded":
+                from platform_mesh.embedded import build_embedded_http_client
+
+                self._client = build_embedded_http_client(self.config)
+            else:
+                self._client = httpx.AsyncClient(
+                    timeout=self.config.request_timeout_seconds,
+                    trust_env=False,
+                )
         return self._client
 
     async def aclose(self) -> None:
@@ -348,6 +372,150 @@ class MeshOrchestrator:
             "services": services,
         }
 
+    @staticmethod
+    def _resolve_upstream_config(
+        *,
+        upstream_provider: str | None,
+        upstream_model: str | None,
+        upstream_base_url: str | None,
+        upstream_api_key: str | None,
+        fallback_model: str,
+    ) -> tuple[str, str, str | None, str]:
+        provider = (upstream_provider or "local").strip().lower()
+        if provider == "local":
+            return "local", fallback_model, None, "local_reference_engine"
+        if provider not in _EXTERNAL_PROVIDER_DEFAULTS:
+            raise ValueError(
+                f"Unsupported X-Upstream-Provider '{provider}'. "
+                "Supported: local, openai, anthropic, gemini, ollama."
+            )
+        default_base, default_model = _EXTERNAL_PROVIDER_DEFAULTS[provider]
+        if provider in ("openai", "anthropic", "gemini") and not (upstream_api_key or "").strip():
+            raise ValueError(f"X-Upstream-API-Key header is required for provider '{provider}'.")
+        eff_model = (upstream_model or "").strip() or default_model
+        eff_base = (upstream_base_url or "").strip().rstrip("/") or default_base
+        model_source = f"live_external_model:{provider}/{eff_model}"
+        return provider, eff_model, eff_base, model_source
+
+    async def _call_external_llm(
+        self,
+        *,
+        provider: str,
+        model: str,
+        base_url: str,
+        api_key: str | None,
+        prompt: str,
+    ) -> tuple[int, dict[str, Any]]:
+        """Dispatch a sanitized prompt to an external LLM without ever persisting or logging api_key."""
+        secret = (api_key or "").strip()
+
+        def _scrub(text: str) -> str:
+            return text.replace(secret, "[REDACTED]") if secret else text
+
+        async with httpx.AsyncClient(
+            transport=self._external_llm_transport,
+            timeout=self.config.request_timeout_seconds,
+            trust_env=False,
+        ) as ext_client:
+            try:
+                if provider == "openai":
+                    url = f"{base_url}/v1/chat/completions"
+                    resp = await ext_client.post(
+                        url,
+                        headers={"Authorization": f"Bearer {secret}"},
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                        },
+                    )
+                    if resp.status_code >= 400:
+                        return resp.status_code, {"error": _scrub(resp.text[:400])}
+                    data = resp.json()
+                    text = (
+                        ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                    )
+                elif provider == "anthropic":
+                    url = f"{base_url}/v1/messages"
+                    resp = await ext_client.post(
+                        url,
+                        headers={
+                            "x-api-key": secret,
+                            "anthropic-version": "2023-06-01",
+                        },
+                        json={
+                            "model": model,
+                            "max_tokens": 512,
+                            "messages": [{"role": "user", "content": prompt}],
+                        },
+                    )
+                    if resp.status_code >= 400:
+                        return resp.status_code, {"error": _scrub(resp.text[:400])}
+                    data = resp.json()
+                    blocks = data.get("content") or []
+                    text = " ".join(
+                        str(b.get("text", ""))
+                        for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ).strip()
+                elif provider == "gemini":
+                    url = f"{base_url}/v1beta/models/{model}:generateContent"
+                    resp = await ext_client.post(
+                        url,
+                        headers={"x-goog-api-key": secret},
+                        json={"contents": [{"parts": [{"text": prompt}]}]},
+                    )
+                    if resp.status_code >= 400:
+                        return resp.status_code, {"error": _scrub(resp.text[:400])}
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    parts = (
+                        ((candidates[0].get("content") or {}).get("parts") or [])
+                        if candidates
+                        else []
+                    )
+                    text = " ".join(
+                        str(p.get("text", "")) for p in parts if isinstance(p, dict)
+                    ).strip()
+                elif provider == "ollama":
+                    url = f"{base_url}/api/chat"
+                    hdrs = {"Authorization": f"Bearer {secret}"} if secret else {}
+                    resp = await ext_client.post(
+                        url,
+                        headers=hdrs,
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "stream": False,
+                        },
+                    )
+                    if resp.status_code >= 400:
+                        return resp.status_code, {"error": _scrub(resp.text[:400])}
+                    data = resp.json()
+                    msg = data.get("message") or {}
+                    text = str(
+                        msg.get("content")
+                        or ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+                        or ""
+                    )
+                else:
+                    return 400, {"error": f"Unsupported provider: {provider}"}
+            except httpx.HTTPError as exc:
+                return 502, {"error": f"External LLM transport error: {_scrub(str(exc))}"}
+
+        return 200, {
+            "id": f"ext-{secrets.token_hex(6)}",
+            "object": "chat.completion",
+            "provider": provider,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+
     async def execute_pipeline_stream(
         self,
         *,
@@ -360,12 +528,23 @@ class MeshOrchestrator:
         vitals: dict[str, Any] | None = None,
         inferlens_tier: str | None = None,
         inferlens_priority: str | None = None,
+        upstream_provider: str | None = None,
+        upstream_model: str | None = None,
+        upstream_base_url: str | None = None,
+        upstream_api_key: str | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Run the live multi-hop HTTP pipeline and yield real-time SSE events per hop."""
         t_total = time.perf_counter()
         spans: list[dict[str, Any]] = []
         hops_executed: list[str] = []
         effective_top_k = top_k if top_k is not None else int(self.runtime_policy["rag_top_k"])
+        provider, eff_model, eff_base_url, model_source = self._resolve_upstream_config(
+            upstream_provider=upstream_provider,
+            upstream_model=upstream_model,
+            upstream_base_url=upstream_base_url,
+            upstream_api_key=upstream_api_key,
+            fallback_model=model,
+        )
 
         yield (
             "trace_started",
@@ -375,6 +554,7 @@ class MeshOrchestrator:
                 "traceparent": trace.traceparent,
                 "tenant_id": auth.tenant_id,
                 "mode": workflow,
+                "model_source": model_source,
             },
         )
 
@@ -489,6 +669,7 @@ class MeshOrchestrator:
                 "traceparent": trace.traceparent,
                 "tenant_id": auth.tenant_id,
                 "workflow": workflow,
+                "model_source": model_source,
                 "outcome": "BLOCKED_BY_FIREWALL",
                 "status_code": 403,
                 "hops_executed": hops_executed,
@@ -523,61 +704,80 @@ class MeshOrchestrator:
         sanitized_prompt = _extract_sanitized_prompt(fw_body, prompt)
 
         # ------------------------------------------------------------------
-        # HOP 2: InferLens Bench (EWMA latency-aware gateway + auto failover)
+        # HOP 2: InferLens Bench (local) OR Live External LLM (BYOK)
         # ------------------------------------------------------------------
         yield ("hop_started", {"hop": 2, "service": "inferlens-bench"})
         hop2_span = trace.child_span()
         hop2_started = datetime.now(UTC).isoformat()
-        hop2_url = f"{self.config.inferlens_url}/v1/chat/completions"
-        hop2_headers = hop2_span.propagation_headers(auth.tenant_id)
-        if inferlens_tier:
-            hop2_headers["X-InferLens-Tier"] = inferlens_tier
-        if inferlens_priority:
-            hop2_headers["X-InferLens-Priority"] = inferlens_priority
-        if self.chaos_state.get("fault_primary_503") and not self.chaos_state.get(
-            "primary_upstream_url"
-        ):
-            hop2_headers["X-InferLens-Fault-Primary"] = "true"
-
-        t0 = time.perf_counter()
-        inf_resp = await self._request_with_retry(
-            "POST",
-            hop2_url,
-            headers=hop2_headers,
-            json_body={
-                "model": model,
-                "messages": [{"role": "user", "content": sanitized_prompt}],
-                "stream": False,
-            },
-        )
-        hop2_ms = (time.perf_counter() - t0) * 1000.0
-        self.metrics.observe_latency("inferlens-bench", auth.tenant_id, hop2_ms / 1000.0)
-        hops_executed.append("inferlens-bench")
-
-        inf_backend = inf_resp.headers.get("X-InferLens-Backend", "unknown")
-        inf_latency_hdr = inf_resp.headers.get("X-InferLens-Latency-Ms")
-        inf_body = inf_resp.json() if inf_resp.status_code < 500 else {"error": inf_resp.text}
         failover_triggered = False
 
-        # Detect failover either from backend name (secondary/fallback) or live router counter delta
-        if inf_resp.status_code == 200:
-            async with self._failover_lock:
-                try:
-                    m_resp = await self._get_client().get(
-                        f"{self.config.inferlens_url}/v1/metrics", timeout=2.0
-                    )
-                    if m_resp.status_code == 200:
-                        total_fo = int(m_resp.json().get("total_failovers", 0))
-                        if total_fo > self._known_inferlens_failovers:
-                            delta = total_fo - self._known_inferlens_failovers
-                            self._known_inferlens_failovers = total_fo
+        if provider != "local":
+            assert eff_base_url is not None
+            hop2_url = f"{eff_base_url} ({provider})"
+            t0 = time.perf_counter()
+            inf_status, inf_body = await self._call_external_llm(
+                provider=provider,
+                model=eff_model,
+                base_url=eff_base_url,
+                api_key=upstream_api_key,
+                prompt=sanitized_prompt,
+            )
+            hop2_ms = (time.perf_counter() - t0) * 1000.0
+            self.metrics.observe_latency("inferlens-bench", auth.tenant_id, hop2_ms / 1000.0)
+            hops_executed.append("inferlens-bench")
+            inf_backend = f"external:{provider}/{eff_model}"
+            inf_latency_hdr = None
+        else:
+            hop2_url = f"{self.config.inferlens_url}/v1/chat/completions"
+            hop2_headers = hop2_span.propagation_headers(auth.tenant_id)
+            if inferlens_tier:
+                hop2_headers["X-InferLens-Tier"] = inferlens_tier
+            if inferlens_priority:
+                hop2_headers["X-InferLens-Priority"] = inferlens_priority
+            if self.chaos_state.get("fault_primary_503") and not self.chaos_state.get(
+                "primary_upstream_url"
+            ):
+                hop2_headers["X-InferLens-Fault-Primary"] = "true"
+
+            t0 = time.perf_counter()
+            inf_resp = await self._request_with_retry(
+                "POST",
+                hop2_url,
+                headers=hop2_headers,
+                json_body={
+                    "model": eff_model,
+                    "messages": [{"role": "user", "content": sanitized_prompt}],
+                    "stream": False,
+                },
+            )
+            hop2_ms = (time.perf_counter() - t0) * 1000.0
+            self.metrics.observe_latency("inferlens-bench", auth.tenant_id, hop2_ms / 1000.0)
+            hops_executed.append("inferlens-bench")
+
+            inf_status = inf_resp.status_code
+            inf_backend = inf_resp.headers.get("X-InferLens-Backend", "unknown")
+            inf_latency_hdr = inf_resp.headers.get("X-InferLens-Latency-Ms")
+            inf_body = inf_resp.json() if inf_status < 500 else {"error": inf_resp.text}
+
+            # Detect failover either from backend name (secondary/fallback) or live router counter delta
+            if inf_status == 200:
+                async with self._failover_lock:
+                    try:
+                        m_resp = await self._get_client().get(
+                            f"{self.config.inferlens_url}/v1/metrics", timeout=2.0
+                        )
+                        if m_resp.status_code == 200:
+                            total_fo = int(m_resp.json().get("total_failovers", 0))
+                            if total_fo > self._known_inferlens_failovers:
+                                delta = total_fo - self._known_inferlens_failovers
+                                self._known_inferlens_failovers = total_fo
+                                failover_triggered = True
+                                for _ in range(delta):
+                                    self.metrics.record_failover(auth.tenant_id, inf_backend)
+                    except Exception:
+                        if "secondary" in inf_backend.lower() or "fallback" in inf_backend.lower():
                             failover_triggered = True
-                            for _ in range(delta):
-                                self.metrics.record_failover(auth.tenant_id, inf_backend)
-                except Exception:
-                    if "secondary" in inf_backend.lower() or "fallback" in inf_backend.lower():
-                        failover_triggered = True
-                        self.metrics.record_failover(auth.tenant_id, inf_backend)
+                            self.metrics.record_failover(auth.tenant_id, inf_backend)
 
         spans.append(
             {
@@ -585,12 +785,13 @@ class MeshOrchestrator:
                 "parent_span_id": trace.span_id,
                 "hop_name": "inferlens-bench",
                 "service_url": hop2_url,
-                "status_code": inf_resp.status_code,
-                "outcome": "ok" if inf_resp.status_code == 200 else "error",
+                "status_code": inf_status,
+                "outcome": "ok" if inf_status == 200 else "error",
                 "latency_ms": round(hop2_ms, 3),
                 "started_at": hop2_started,
                 "metadata": {
                     "backend": inf_backend,
+                    "model_source": model_source,
                     "gateway_latency_ms": float(inf_latency_hdr) if inf_latency_hdr else round(hop2_ms, 2),
                     "failover_triggered": failover_triggered,
                 },
@@ -603,8 +804,9 @@ class MeshOrchestrator:
             tenant_id=auth.tenant_id,
             hop="inferlens-bench",
             extra={
-                "status_code": inf_resp.status_code,
+                "status_code": inf_status,
                 "backend": inf_backend,
+                "model_source": model_source,
                 "failover_triggered": failover_triggered,
                 "latency_ms": round(hop2_ms, 2),
             },
@@ -614,12 +816,13 @@ class MeshOrchestrator:
             {
                 "hop": 2,
                 "service": "inferlens-bench",
-                "status": inf_resp.status_code,
+                "status": inf_status,
                 "latency_ms": round(hop2_ms, 3),
                 "summary": f"backend={inf_backend}, failover={failover_triggered}",
                 "payload": {
                     "backend": inf_backend,
-                    "status_code": inf_resp.status_code,
+                    "model_source": model_source,
+                    "status_code": inf_status,
                     "failover_triggered": failover_triggered,
                 },
             },
@@ -851,7 +1054,7 @@ class MeshOrchestrator:
             )
 
         # Determine final outcome
-        if inf_resp.status_code >= 500:
+        if inf_status >= 500:
             outcome = "INFERENCE_ERROR"
             final_status = 502
         elif workflow == "clinical":
@@ -882,6 +1085,7 @@ class MeshOrchestrator:
             "traceparent": trace.traceparent,
             "tenant_id": auth.tenant_id,
             "workflow": workflow,
+            "model_source": model_source,
             "outcome": outcome,
             "status_code": final_status,
             "hops_executed": hops_executed,
@@ -893,7 +1097,8 @@ class MeshOrchestrator:
             },
             "inference": {
                 "backend": inf_backend,
-                "status_code": inf_resp.status_code,
+                "model_source": model_source,
+                "status_code": inf_status,
                 "failover_triggered": failover_triggered,
                 "response": inf_body,
             },
@@ -934,6 +1139,10 @@ class MeshOrchestrator:
         vitals: dict[str, Any] | None = None,
         inferlens_tier: str | None = None,
         inferlens_priority: str | None = None,
+        upstream_provider: str | None = None,
+        upstream_model: str | None = None,
+        upstream_base_url: str | None = None,
+        upstream_api_key: str | None = None,
     ) -> dict[str, Any]:
         """Run the live multi-hop HTTP pipeline across Hop 1 -> Hop 2 -> Hop 3 -> Hop 4."""
         final_result: dict[str, Any] | None = None
@@ -947,11 +1156,169 @@ class MeshOrchestrator:
             vitals=vitals,
             inferlens_tier=inferlens_tier,
             inferlens_priority=inferlens_priority,
+            upstream_provider=upstream_provider,
+            upstream_model=upstream_model,
+            upstream_base_url=upstream_base_url,
+            upstream_api_key=upstream_api_key,
         ):
             if event_name == "done":
                 final_result = payload
         assert final_result is not None
         return final_result
+
+    # ------------------------------------------------------------------
+    # Custom Document Ingest & Signed Proof Receipts
+    # ------------------------------------------------------------------
+
+    async def ingest_document(
+        self,
+        *,
+        auth: AuthContext,
+        trace: TraceContext,
+        title: str,
+        content: str,
+        filename: str = "uploaded.txt",
+    ) -> dict[str, Any]:
+        """Validate and forward a custom document into VeriCite RAG (or embedded FTS5 index)."""
+        clean_title = title.strip()
+        clean_content = content.strip()
+        clean_filename = Path(filename.strip() or "uploaded.txt").name
+        if not clean_title or not clean_content:
+            raise ValueError("Document title and content must be non-empty.")
+        raw_bytes = clean_content.encode("utf-8")
+        if len(raw_bytes) > _MAX_INGEST_BYTES:
+            raise ValueError(f"Document exceeds maximum size of {_MAX_INGEST_BYTES // 1024} KB.")
+
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        hop_span = trace.child_span()
+        t0 = time.perf_counter()
+        resp = await self._request_with_retry(
+            "POST",
+            f"{self.config.vericite_url}/v1/ingest",
+            headers=hop_span.propagation_headers(auth.tenant_id),
+            json_body={
+                "title": clean_title,
+                "content": clean_content,
+                "filename": clean_filename,
+                "text": clean_content,
+                "source": clean_filename,
+            },
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.metrics.observe_latency("vericite-rag-ingest", auth.tenant_id, latency_ms / 1000.0)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"RAG ingest failed ({resp.status_code}): {resp.text[:240]}")
+        body = resp.json()
+        self.metrics.record_audit_event(auth.tenant_id, "document_ingest")
+        return {
+            "doc_id": str(body.get("doc_id") or f"doc-{sha256[:12]}"),
+            "title": clean_title,
+            "filename": clean_filename,
+            "chunks_indexed": int(body.get("chunks_indexed") or body.get("chunks") or 1),
+            "sha256": str(body.get("sha256") or sha256),
+            "tenant_id": auth.tenant_id,
+            "trace_id": trace.trace_id,
+            "latency_ms": latency_ms,
+        }
+
+    @staticmethod
+    def build_trace_receipt(trace_record: dict[str, Any]) -> dict[str, Any]:
+        """Build a canonical SHA-256 signed proof receipt from a persisted trace record."""
+        summary = trace_record.get("summary") or {}
+        rag = summary.get("rag") or {}
+        raw_claims = rag.get("claims") or []
+        verified_citations = [c for c in raw_claims if isinstance(c, dict) and c.get("supported")]
+        hops = [
+            {
+                "hop_name": sp.get("hop_name"),
+                "status_code": sp.get("status_code"),
+                "outcome": sp.get("outcome"),
+                "latency_ms": sp.get("latency_ms"),
+                "started_at": sp.get("started_at"),
+                "span_id": sp.get("span_id"),
+            }
+            for sp in (trace_record.get("spans") or [])
+        ]
+        receipt_body: dict[str, Any] = {
+            "receipt_version": "1.0",
+            "recorded_at": trace_record.get("created_at"),
+            "trace_id": trace_record.get("trace_id"),
+            "traceparent": summary.get("traceparent"),
+            "tenant_id": trace_record.get("tenant_id"),
+            "workflow": trace_record.get("workflow"),
+            "model_source": summary.get("model_source") or "local_reference_engine",
+            "outcome": trace_record.get("outcome"),
+            "status_code": trace_record.get("status_code"),
+            "total_latency_ms": trace_record.get("total_latency_ms"),
+            "firewall_decision": trace_record.get("firewall_decision"),
+            "inferlens_backend": trace_record.get("inferlens_backend"),
+            "failover_triggered": bool(trace_record.get("failover_triggered", False)),
+            "citation_count": int(trace_record.get("citation_count", 0)),
+            "verified_citations": verified_citations,
+            "phi_redaction_count": int(trace_record.get("phi_redactions", 0)),
+            "clinical_case_id": trace_record.get("clinical_case_id"),
+            "hops": hops,
+            "what_this_does_not_show": list(_WHAT_THIS_DOES_NOT_SHOW),
+        }
+        canonical = json.dumps(receipt_body, sort_keys=True, separators=(",", ":"), default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return {**receipt_body, "receipt_sha256": digest}
+
+    @staticmethod
+    def render_receipt_html(receipt: dict[str, Any]) -> str:
+        """Render a self-contained, zero-CDN warm ink-and-paper HTML proof receipt."""
+        esc = html.escape
+        hop_rows = "".join(
+            f"<tr><td>{esc(str(h.get('hop_name', '')))}</td>"
+            f"<td>{esc(str(h.get('status_code', '')))}</td>"
+            f"<td>{esc(str(h.get('outcome', '')))}</td>"
+            f"<td>{esc(str(h.get('latency_ms', '')))} ms</td></tr>"
+            for h in (receipt.get("hops") or [])
+        )
+        cite_items = "".join(
+            f"<li>{esc(str(c.get('claim', '')))}</li>"
+            for c in (receipt.get("verified_citations") or [])
+        ) or "<li>No verified RAG citations for this trace.</li>"
+        boundary_items = "".join(
+            f"<li>{esc(str(item))}</li>"
+            for item in (receipt.get("what_this_does_not_show") or [])
+        )
+        return (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
+            f"<title>Proof Receipt · {esc(str(receipt.get('trace_id', '')))}</title>"
+            "<style>"
+            "body{margin:0;padding:32px;background:#f3ede2;color:#2b2622;"
+            "font-family:Georgia,serif;font-size:15px;line-height:1.5;}"
+            ".sheet{max-width:840px;margin:0 auto;background:#fbf7f0;"
+            "border:1.5px solid #877663;border-radius:6px;padding:28px;}"
+            "h1{margin:0 0 6px;font-size:26px;font-weight:600;}"
+            "h2{margin:20px 0 8px;font-size:16px;text-transform:uppercase;letter-spacing:0.04em;}"
+            ".meta{font-family:ui-monospace,Consolas,monospace;font-size:14px;color:#5a5047;}"
+            "table{width:100%;border-collapse:collapse;margin-top:8px;"
+            "font-family:ui-monospace,Consolas,monospace;font-size:14px;}"
+            "th,td{text-align:left;padding:8px;border-bottom:1px solid #d5c8b4;}"
+            ".box{background:#ece4d5;border:1.5px dashed #877663;border-radius:5px;padding:12px 16px;margin-top:16px;}"
+            ".digest{word-break:break-all;font-family:ui-monospace,Consolas,monospace;font-size:14px;}"
+            "</style></head><body><div class='sheet'>"
+            "<h1>AI Platform Mesh · Proof Receipt</h1>"
+            f"<p class='meta'>Trace ID: {esc(str(receipt.get('trace_id', '')))} · "
+            f"Outcome: {esc(str(receipt.get('outcome', '')))} · "
+            f"Model Source: {esc(str(receipt.get('model_source', '')))}</p>"
+            f"<p class='meta'>W3C traceparent: {esc(str(receipt.get('traceparent', 'n/a')))}<br/>"
+            f"Tenant: {esc(str(receipt.get('tenant_id', '')))} · "
+            f"PHI Redactions: {esc(str(receipt.get('phi_redaction_count', 0)))} · "
+            f"Total Latency: {esc(str(receipt.get('total_latency_ms', 0)))} ms</p>"
+            "<h2>Hop Timings &amp; Verdicts</h2>"
+            "<table><thead><tr><th>Hop</th><th>Status</th><th>Outcome</th><th>Latency</th></tr></thead>"
+            f"<tbody>{hop_rows}</tbody></table>"
+            "<h2>Verified Citations</h2>"
+            f"<ul>{cite_items}</ul>"
+            "<div class='box'><h2>What This Does Not Show</h2>"
+            f"<ul>{boundary_items}</ul></div>"
+            "<h2>Receipt Integrity Digest (SHA-256)</h2>"
+            f"<p class='digest'>{esc(str(receipt.get('receipt_sha256', '')))}</p>"
+            "</div></body></html>"
+        )
 
     async def run_flywheel_stream(
         self,

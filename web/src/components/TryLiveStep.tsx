@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { consumeSsePost, SseEvent } from '../api';
+import { apiJson, consumeSsePost, IngestResponse, SseEvent } from '../api';
+
+type ExternalProvider = 'openai' | 'anthropic' | 'gemini' | 'ollama';
+
+const PROVIDER_DEFAULTS: Record<ExternalProvider, { label: string; model: string; baseUrl: string }> = {
+  openai: { label: 'OpenAI', model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com' },
+  anthropic: { label: 'Anthropic', model: 'claude-3-5-haiku-latest', baseUrl: 'https://api.anthropic.com' },
+  gemini: { label: 'Gemini', model: 'gemini-2.0-flash', baseUrl: 'https://generativelanguage.googleapis.com' },
+  ollama: { label: 'Ollama (Local)', model: 'llama3.2', baseUrl: 'http://localhost:11434' },
+};
 
 interface TryLiveStepProps {
   apiKey: string;
@@ -150,12 +159,104 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
   const [selectedHop, setSelectedHop] = useState<number>(1);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [traceId, setTraceId] = useState<string | null>(null);
   const [traceparent, setTraceparent] = useState<string | null>(null);
   const [finalOutcome, setFinalOutcome] = useState<string | null>(null);
+  const [activeModelSource, setActiveModelSource] = useState<string>('local_reference_engine');
   const [answerText, setAnswerText] = useState<string | null>(null);
   const [claims, setClaims] = useState<Array<{ claim?: string; supported?: boolean }>>([]);
   const [blockedInfo, setBlockedInfo] = useState<Record<string, unknown> | null>(null);
   const [clinicalCaseId, setClinicalCaseId] = useState<string | null>(null);
+  const [lastEffectiveKey, setLastEffectiveKey] = useState<string>(apiKey);
+
+  // Collapsible disclosure 1: Test with your own document
+  const [docOpen, setDocOpen] = useState(false);
+  const [docTitle, setDocTitle] = useState('');
+  const [docFilename, setDocFilename] = useState('custom-note.txt');
+  const [docContent, setDocContent] = useState('');
+  const [ingesting, setIngesting] = useState(false);
+  const [ingestError, setIngestError] = useState<string | null>(null);
+  const [ingestedDoc, setIngestedDoc] = useState<IngestResponse | null>(null);
+
+  // Collapsible disclosure 2: Model source (Local reference <-> Live external BYOK)
+  const [modelOpen, setModelOpen] = useState(false);
+  const [modelMode, setModelMode] = useState<'local' | 'external'>('local');
+  const [provider, setProvider] = useState<ExternalProvider>('openai');
+  const [externalModel, setExternalModel] = useState(PROVIDER_DEFAULTS.openai.model);
+  const [externalBaseUrl, setExternalBaseUrl] = useState('');
+  const [externalApiKey, setExternalApiKey] = useState('');
+
+  // Proof receipt download feedback
+  const [downloadingReceipt, setDownloadingReceipt] = useState(false);
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setDocFilename(file.name);
+    if (!docTitle.trim()) {
+      setDocTitle(file.name.replace(/\.(txt|md)$/i, ''));
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setDocContent(reader.result);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleIngestDocument = async () => {
+    setIngesting(true);
+    setIngestError(null);
+    try {
+      const res = await apiJson<IngestResponse>('/v1/mesh/ingest', apiKey, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: docTitle.trim() || docFilename,
+          content: docContent,
+          filename: docFilename || 'uploaded.txt',
+        }),
+      });
+      setIngestedDoc(res);
+    } catch (err) {
+      setIngestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const handleProviderChange = (next: ExternalProvider) => {
+    setProvider(next);
+    setExternalModel(PROVIDER_DEFAULTS[next].model);
+    setExternalBaseUrl(next === 'ollama' ? PROVIDER_DEFAULTS.ollama.baseUrl : '');
+  };
+
+  const handleDownloadReceipt = async (fmt: 'json' | 'html') => {
+    if (!traceId) return;
+    setDownloadingReceipt(true);
+    try {
+      const resp = await fetch(
+        `/v1/mesh/traces/${encodeURIComponent(traceId)}/receipt?format=${fmt}&download=1`,
+        { headers: { 'X-API-Key': lastEffectiveKey } }
+      );
+      if (!resp.ok) {
+        throw new Error(`Could not download receipt (HTTP ${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `proof-receipt-${traceId}.${fmt}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingReceipt(false);
+    }
+  };
 
   const selectPreset = (p: (typeof PRESETS)[number]) => {
     setWorkflow(p.workflow);
@@ -166,6 +267,7 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
   const runLiveCheck = async () => {
     setRunning(true);
     setError(null);
+    setTraceId(null);
     setTraceparent(null);
     setFinalOutcome(null);
     setAnswerText(null);
@@ -187,6 +289,21 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
 
     const effectiveKey =
       workflow === 'clinical' ? 'mesh-key-clinical-dev' : apiKey;
+    setLastEffectiveKey(effectiveKey);
+
+    const extraHeaders: Record<string, string> = {};
+    if (modelMode === 'external') {
+      extraHeaders['X-Upstream-Provider'] = provider;
+      if (externalModel.trim()) {
+        extraHeaders['X-Upstream-Model'] = externalModel.trim();
+      }
+      if (externalBaseUrl.trim()) {
+        extraHeaders['X-Upstream-Base-URL'] = externalBaseUrl.trim();
+      }
+      if (externalApiKey.trim()) {
+        extraHeaders['X-Upstream-API-Key'] = externalApiKey.trim();
+      }
+    }
 
     try {
       await consumeSsePost(
@@ -196,7 +313,9 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
         (ev: SseEvent) => {
           const d = ev.data;
           if (ev.event === 'trace_started') {
+            if (d.trace_id) setTraceId(String(d.trace_id));
             setTraceparent(String(d.traceparent ?? ''));
+            if (d.model_source) setActiveModelSource(String(d.model_source));
           } else if (ev.event === 'hop_started') {
             const hopNum = Number(d.hop);
             setSelectedHop(hopNum);
@@ -273,12 +392,22 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
           } else if (ev.event === 'done') {
             const outcome = String(d.outcome ?? 'DONE');
             setFinalOutcome(outcome);
+            if (d.trace_id) setTraceId(String(d.trace_id));
             if (d.traceparent) setTraceparent(String(d.traceparent));
+            if (d.model_source) setActiveModelSource(String(d.model_source));
             const rag = (d.rag as Record<string, unknown> | undefined) ?? undefined;
             if (rag && typeof rag.answer === 'string') {
               setAnswerText(rag.answer);
               if (Array.isArray(rag.claims) && rag.claims.length > 0) {
                 setClaims(rag.claims as Array<{ claim?: string; supported?: boolean }>);
+              }
+            } else {
+              const inf = (d.inference as Record<string, unknown> | undefined) ?? undefined;
+              const respObj = (inf?.response as Record<string, unknown> | undefined) ?? undefined;
+              const choices = (respObj?.choices as Array<Record<string, unknown>> | undefined) ?? [];
+              const msg = (choices[0]?.message as Record<string, unknown> | undefined) ?? undefined;
+              if (msg && typeof msg.content === 'string' && msg.content.trim()) {
+                setAnswerText(msg.content);
               }
             }
             const clin = (d.clinical as Record<string, unknown> | undefined) ?? undefined;
@@ -289,7 +418,8 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
               setBlockedInfo((prev) => prev ?? (d.firewall as Record<string, unknown>) ?? { outcome });
             }
           }
-        }
+        },
+        extraHeaders
       );
       onRefreshOverview();
     } catch (err) {
@@ -632,6 +762,206 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
             </button>
           </div>
 
+          {/* Collapsible Disclosure 1: Test with your own document */}
+          <div className="disclosure-box">
+            <button
+              type="button"
+              className="disclosure-toggle"
+              aria-expanded={docOpen}
+              data-testid="toggle-upload-doc"
+              onClick={() => setDocOpen((v) => !v)}
+            >
+              <span>
+                {techMode
+                  ? 'Custom Corpus Ingest (POST /v1/mesh/ingest)'
+                  : 'Test with your own document'}
+              </span>
+              <span>{docOpen ? '−' : '+'}</span>
+            </button>
+            {docOpen && (
+              <div className="disclosure-body">
+                <div className="field-grid">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="doc-file-input">
+                      Choose a .txt or .md file
+                    </label>
+                    <input
+                      id="doc-file-input"
+                      type="file"
+                      accept=".txt,.md,text/plain,text/markdown"
+                      className="field-input"
+                      onChange={handleFileUpload}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="doc-title-input">
+                      Document title
+                    </label>
+                    <input
+                      id="doc-title-input"
+                      type="text"
+                      className="field-input"
+                      data-testid="ingest-title-input"
+                      placeholder="e.g. Clinic Triage Policy 2026"
+                      value={docTitle}
+                      onChange={(e) => setDocTitle(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="doc-content-input">
+                    Or paste source text (up to 500 KB)
+                  </label>
+                  <textarea
+                    id="doc-content-input"
+                    className="prompt-input"
+                    data-testid="ingest-content-input"
+                    placeholder="Paste paragraphs from your policy, manual, or notes…"
+                    value={docContent}
+                    onChange={(e) => setDocContent(e.target.value)}
+                  />
+                </div>
+                <div className="hero-actions">
+                  <button
+                    type="button"
+                    className="btn-ink"
+                    data-testid="ingest-doc-btn"
+                    disabled={ingesting || !docContent.trim()}
+                    onClick={handleIngestDocument}
+                  >
+                    {ingesting ? 'Indexing…' : 'Add to source library'}
+                  </button>
+                  {ingestedDoc && (
+                    <span
+                      className="status-chip state-verified"
+                      data-testid="ingest-confirm-pill"
+                    >
+                      Added &ldquo;{ingestedDoc.title}&rdquo; · {ingestedDoc.chunks_indexed}{' '}
+                      {ingestedDoc.chunks_indexed === 1 ? 'section' : 'sections'} indexed ·{' '}
+                      {ingestedDoc.sha256.slice(0, 10)}
+                    </span>
+                  )}
+                </div>
+                {ingestError && (
+                  <div className="plate state-conflict">
+                    <strong>Upload issue:</strong> {ingestError}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Collapsible Disclosure 2: Model source (Local reference <-> Live external BYOK) */}
+          <div className="disclosure-box">
+            <button
+              type="button"
+              className="disclosure-toggle"
+              aria-expanded={modelOpen}
+              data-testid="toggle-model-source"
+              onClick={() => setModelOpen((v) => !v)}
+            >
+              <span>
+                {techMode
+                  ? `Upstream Model Source (${modelMode === 'local' ? 'local_reference_engine' : `${provider}/${externalModel}`})`
+                  : 'Model source: Local reference ↔ Live external model (BYOK)'}
+              </span>
+              <span>{modelOpen ? '−' : '+'}</span>
+            </button>
+            {modelOpen && (
+              <div className="disclosure-body">
+                <div className="preset-row" style={{ marginBottom: 0 }}>
+                  <button
+                    type="button"
+                    className={`btn-ink ${modelMode === 'local' ? 'is-selected' : ''}`}
+                    data-testid="model-mode-local"
+                    onClick={() => setModelMode('local')}
+                  >
+                    Local reference engine ($0, offline)
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-ink ${modelMode === 'external' ? 'is-selected' : ''}`}
+                    data-testid="model-mode-external"
+                    onClick={() => setModelMode('external')}
+                  >
+                    Live external model (your key)
+                  </button>
+                </div>
+
+                {modelMode === 'external' && (
+                  <>
+                    <div className="field-grid">
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="byok-provider">
+                          Provider
+                        </label>
+                        <select
+                          id="byok-provider"
+                          className="field-input"
+                          data-testid="byok-provider-select"
+                          value={provider}
+                          onChange={(e) => handleProviderChange(e.target.value as ExternalProvider)}
+                        >
+                          <option value="openai">OpenAI</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="gemini">Gemini</option>
+                          <option value="ollama">Ollama</option>
+                        </select>
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="byok-model">
+                          Model
+                        </label>
+                        <input
+                          id="byok-model"
+                          type="text"
+                          className="field-input"
+                          data-testid="byok-model-input"
+                          value={externalModel}
+                          onChange={(e) => setExternalModel(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="field-grid">
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="byok-api-key">
+                          API key {provider === 'ollama' ? '(optional for local Ollama)' : '(required)'}
+                        </label>
+                        <input
+                          id="byok-api-key"
+                          type="password"
+                          autoComplete="off"
+                          className="field-input"
+                          data-testid="byok-apikey-input"
+                          placeholder={provider === 'ollama' ? 'Optional token' : 'Paste API key…'}
+                          value={externalApiKey}
+                          onChange={(e) => setExternalApiKey(e.target.value)}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="byok-base-url">
+                          Base URL (optional, e.g. Ollama)
+                        </label>
+                        <input
+                          id="byok-base-url"
+                          type="text"
+                          className="field-input"
+                          data-testid="byok-baseurl-input"
+                          placeholder={PROVIDER_DEFAULTS[provider].baseUrl}
+                          value={externalBaseUrl}
+                          onChange={(e) => setExternalBaseUrl(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <p className="plate__sub" style={{ margin: 0 }}>
+                      Held in memory for this request only — never saved to disk or written to logs.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
           {error && (
             <div className="plate state-conflict" style={{ marginTop: 12 }}>
               <strong>Request issue:</strong> {error}
@@ -661,7 +991,16 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
               style={{ marginTop: 12 }}
               data-testid="citation-callout"
             >
-              <strong>{techMode ? 'Grounded RAG Response' : 'Checked Answer'}</strong>
+              <div className="plate__head" style={{ marginBottom: 6 }}>
+                <strong>{techMode ? 'Grounded RAG Response' : 'Checked Answer'}</strong>
+                <span className="status-chip state-verified" data-testid="model-source-badge">
+                  {activeModelSource === 'local_reference_engine'
+                    ? techMode
+                      ? 'local_reference_engine'
+                      : 'Local reference engine'
+                    : activeModelSource}
+                </span>
+              </div>
               <p style={{ margin: '6px 0 0' }}>{renderInlineRich(answerText)}</p>
               {claims.length > 0 && (
                 <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
@@ -687,6 +1026,29 @@ export const TryLiveStep: React.FC<TryLiveStepProps> = ({
                   <span data-testid="traceparent-value">{traceparent}</span>
                 </div>
               )}
+            </div>
+          )}
+
+          {traceId && finalOutcome && (
+            <div className="hero-actions" style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn-ink"
+                data-testid="download-receipt-json-btn"
+                disabled={downloadingReceipt}
+                onClick={() => handleDownloadReceipt('json')}
+              >
+                {downloadingReceipt ? 'Preparing…' : 'Download Proof Receipt (JSON)'}
+              </button>
+              <button
+                type="button"
+                className="btn-ink"
+                data-testid="download-receipt-html-btn"
+                disabled={downloadingReceipt}
+                onClick={() => handleDownloadReceipt('html')}
+              >
+                Download Proof Receipt (HTML)
+              </button>
             </div>
           )}
 
