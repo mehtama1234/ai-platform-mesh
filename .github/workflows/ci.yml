@@ -10,17 +10,24 @@ jobs:
   test-and-lint:
     runs-on: ubuntu-latest
     env:
-      # Hop 6 code and tests import the sibling semantic-trust-plane repo at runtime
+      # Hop 6 code and tests import sibling semantic-trust-plane & trustplane-firewall repos at runtime
       # (see _resolve_semantic_trust_plane_repo in src/platform_mesh/orchestrator.py).
       SEMANTIC_TRUST_PLANE_REPO: ${{ github.workspace }}/semantic-trust-plane
+      PYTHONPATH: ${{ github.workspace }}/semantic-trust-plane/src:${{ github.workspace }}/trustplane-firewall/src
     steps:
       - uses: actions/checkout@v4
       - name: Check out sibling semantic-trust-plane repo
         uses: actions/checkout@v4
         with:
           repository: mehtama1234/semantic-trust-plane
-          ref: e8f59ac4f2de9d469c763a8278cd1c66adb1158f
+          ref: main
           path: semantic-trust-plane
+      - name: Check out sibling trustplane-firewall repo
+        uses: actions/checkout@v4
+        with:
+          repository: mehtama1234/trustplane-firewall
+          ref: main
+          path: trustplane-firewall
       - uses: astral-sh/setup-uv@v4
         with:
           python-version: "3.12"
