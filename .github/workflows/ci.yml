@@ -28,6 +28,10 @@ jobs:
           repository: mehtama1234/trustplane-firewall
           ref: main
           path: trustplane-firewall
+      - name: Symlink sibling repos alongside workspace root
+        run: |
+          ln -sfn "${{ github.workspace }}/semantic-trust-plane" "${{ github.workspace }}/../semantic-trust-plane"
+          ln -sfn "${{ github.workspace }}/trustplane-firewall" "${{ github.workspace }}/../trustplane-firewall"
       - uses: astral-sh/setup-uv@v4
         with:
           python-version: "3.12"
