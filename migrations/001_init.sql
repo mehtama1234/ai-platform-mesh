@@ -108,3 +108,32 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 
 CREATE INDEX IF NOT EXISTS idx_eval_runs_tenant_created
     ON eval_runs (tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    version_num INTEGER NOT NULL,
+    policy_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    policy_sha256 TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, version_num)
+);
+
+CREATE INDEX IF NOT EXISTS idx_policy_versions_tenant_active
+    ON policy_versions (tenant_id, is_active, version_num);
+
+CREATE TABLE IF NOT EXISTS replay_runs (
+    replay_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    baseline_version INTEGER NOT NULL,
+    candidate_policy_json TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    report_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_replay_runs_tenant_created
+    ON replay_runs (tenant_id, created_at);

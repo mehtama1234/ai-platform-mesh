@@ -18,6 +18,7 @@ from platform_mesh.config import MeshConfig
 from platform_mesh.eval_suite import run_release_gate
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.orchestrator import MeshOrchestrator
+from platform_mesh.replay import run_policy_replay_diff, verify_replay_report_signature
 from platform_mesh.storage import MeshStore
 
 
@@ -95,6 +96,73 @@ def _run_eval_gate_cli(*, embedded: bool, output_path: Path, tenant_id: str) -> 
     return 0 if verdict == "PASS_RELEASE" else 1
 
 
+def _run_replay_diff_cli(
+    *,
+    embedded: bool,
+    firewall_mode: str,
+    rag_top_k: int | None,
+    abstain_on_low_support: bool | None,
+    max_traces: int,
+    output_path: Path,
+    tenant_id: str,
+) -> int:
+    cfg = MeshConfig.from_env()
+    if embedded:
+        cfg.mesh_mode = "embedded"
+        cfg.database_url = "sqlite:///:memory:"
+    store = MeshStore(database_url=cfg.database_url)
+    store.seed_tenants(cfg.tenants)
+    metrics = MetricsRegistry()
+    orchestrator = MeshOrchestrator(config=cfg, metrics=metrics, store=store)
+    store.ensure_baseline_policy(
+        tenant_id=tenant_id,
+        default_policy=orchestrator.get_policy(),
+    )
+
+    candidate: dict[str, object] = {"firewall_mode": firewall_mode}
+    if rag_top_k is not None:
+        candidate["rag_top_k"] = rag_top_k
+    if abstain_on_low_support is not None:
+        candidate["abstain_on_low_support"] = abstain_on_low_support
+
+    async def _exec() -> dict[str, object]:
+        try:
+            return await run_policy_replay_diff(
+                orchestrator,
+                tenant_id,
+                candidate,
+                max_traces=max_traces,
+            )
+        finally:
+            await orchestrator.aclose()
+            store.close()
+
+    report = asyncio.run(_exec())
+    if not verify_replay_report_signature(report):
+        print("ERROR: Replay diff report SHA-256 signature verification failed.", file=sys.stderr)
+        return 1
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    summary = report["summary"]
+    print(f"=== AI Platform Mesh Live Trace Replay Diff ({cfg.mesh_mode}) ===")
+    print(f"Replay ID     : {report['replay_id']}")
+    print(f"Trace Source  : {report['trace_source']}")
+    print(
+        f"Summary       : {summary['total_replayed']} replayed · "
+        f"{summary['unchanged_count']} unchanged · {summary['flipped_count']} flipped"
+    )
+    print(
+        f"Deltas        : newly_blocked={summary['newly_blocked']} "
+        f"newly_abstained={summary['newly_abstained']} newly_grounded={summary['newly_grounded']}"
+    )
+    print(f"Recommend     : {summary['recommendation']}")
+    print(f"Report SHA256 : {report['report_sha256']} (VERIFIED)")
+    print(f"Saved to      : {output_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="platform-mesh", description="AI Platform Mesh CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -129,6 +197,41 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_eval.add_argument("--tenant-id", default="tenant-alpha")
 
+    p_replay = sub.add_parser(
+        "replay-diff",
+        help="Replay recent/canonical traffic under a candidate policy and emit a SHA-256 signed diff report",
+    )
+    p_replay.add_argument(
+        "--embedded",
+        action="store_true",
+        help="Run against the in-process embedded 5-service ASGI mesh",
+    )
+    p_replay.add_argument(
+        "--firewall-mode",
+        choices=("strict", "balanced", "enforce", "audit"),
+        default="strict",
+        help="Candidate firewall strictness mode (default: strict)",
+    )
+    p_replay.add_argument(
+        "--rag-top-k",
+        type=int,
+        default=None,
+        help="Candidate minimum source matches (rag_top_k)",
+    )
+    p_replay.add_argument(
+        "--abstain-on-low-support",
+        choices=("true", "false"),
+        default=None,
+        help="Override whether to hold low-evidence answers",
+    )
+    p_replay.add_argument("--max-traces", type=int, default=12)
+    p_replay.add_argument(
+        "--output",
+        default="reports/policy_replay_diff.json",
+        help="Path to write SHA-256 signed replay diff report",
+    )
+    p_replay.add_argument("--tenant-id", default="tenant-alpha")
+
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -150,6 +253,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "eval-gate":
         return _run_eval_gate_cli(
             embedded=bool(args.embedded),
+            output_path=Path(args.output),
+            tenant_id=str(args.tenant_id),
+        )
+
+    if args.command == "replay-diff":
+        abstain_opt: bool | None = None
+        if args.abstain_on_low_support is not None:
+            abstain_opt = args.abstain_on_low_support == "true"
+        return _run_replay_diff_cli(
+            embedded=bool(args.embedded),
+            firewall_mode=str(args.firewall_mode),
+            rag_top_k=args.rag_top_k,
+            abstain_on_low_support=abstain_opt,
+            max_traces=int(args.max_traces),
             output_path=Path(args.output),
             tenant_id=str(args.tenant_id),
         )

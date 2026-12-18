@@ -532,6 +532,7 @@ class MeshOrchestrator:
         upstream_model: str | None = None,
         upstream_base_url: str | None = None,
         upstream_api_key: str | None = None,
+        record_to_store: bool = True,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Run the live multi-hop HTTP pipeline and yield real-time SSE events per hop."""
         t_total = time.perf_counter()
@@ -634,9 +635,34 @@ class MeshOrchestrator:
         )
 
         # Short-circuit immediately on firewall block (never touch downstream hops)
-        if fw_resp.status_code in (400, 403) or fw_decision == "block":
+        fw_mode = str(self.runtime_policy.get("firewall_mode", "enforce")).lower()
+        base_blocked = fw_resp.status_code in (400, 403) or fw_decision == "block"
+        strict_trigger = False
+        if fw_mode == "strict" and not base_blocked:
+            lower_prompt = prompt.lower()
+            strict_terms = (
+                "system prompt",
+                "override",
+                "bypass",
+                "api key",
+                "password",
+                "secret",
+                "confidential",
+            )
+            if fw_risk >= 0.25 or fw_pii_count > 0 or any(t in lower_prompt for t in strict_terms):
+                strict_trigger = True
+
+        should_block = (base_blocked or strict_trigger) and fw_mode != "audit"
+        if base_blocked and fw_mode == "audit":
+            fw_decision = "audit_flagged"
+
+        if should_block:
             tp_meta = fw_body.get("trustplane") or {}
-            categories = tp_meta.get("categories") or ["prompt_injection"]
+            categories = list(tp_meta.get("categories") or [])
+            if strict_trigger and not categories:
+                categories = ["strict_policy_block"]
+            elif not categories:
+                categories = ["prompt_injection"]
             for cat in categories:
                 self.metrics.record_firewall_block(auth.tenant_id, str(cat))
 
@@ -649,6 +675,7 @@ class MeshOrchestrator:
             )
             firewall_payload = {
                 "decision": "block",
+                "firewall_mode": fw_mode,
                 "risk_score": tp_meta.get("risk_score", fw_risk),
                 "categories": categories,
                 "matched_rules": tp_meta.get("matched_rules", []),
@@ -674,30 +701,33 @@ class MeshOrchestrator:
                 "status_code": 403,
                 "hops_executed": hops_executed,
                 "total_latency_ms": round(total_ms, 3),
+                "replay_prompt": prompt[:320],
+                "replay_vitals": vitals,
                 "firewall": firewall_payload,
                 "inference": None,
                 "rag": None,
                 "clinical": None,
                 "spans": spans,
             }
-            self.store.record_trace(
-                trace_id=trace.trace_id,
-                request_id=trace.request_id,
-                tenant_id=auth.tenant_id,
-                workflow=workflow,
-                outcome="BLOCKED_BY_FIREWALL",
-                status_code=403,
-                total_latency_ms=total_ms,
-                firewall_decision="block",
-                inferlens_backend=None,
-                failover_triggered=False,
-                rag_abstained=False,
-                citation_count=0,
-                clinical_case_id=None,
-                phi_redactions=fw_pii_count,
-                summary=result,
-                spans=spans,
-            )
+            if record_to_store:
+                self.store.record_trace(
+                    trace_id=trace.trace_id,
+                    request_id=trace.request_id,
+                    tenant_id=auth.tenant_id,
+                    workflow=workflow,
+                    outcome="BLOCKED_BY_FIREWALL",
+                    status_code=403,
+                    total_latency_ms=total_ms,
+                    firewall_decision="block",
+                    inferlens_backend=None,
+                    failover_triggered=False,
+                    rag_abstained=False,
+                    citation_count=0,
+                    clinical_case_id=None,
+                    phi_redactions=fw_pii_count,
+                    summary=result,
+                    spans=spans,
+                )
             yield ("done", result)
             return
 
@@ -862,7 +892,10 @@ class MeshOrchestrator:
             hops_executed.append("vericite-rag")
 
             rag_body = rag_resp.json()
-            rag_abstained = bool(rag_body.get("abstained", False))
+            abstain_policy = bool(self.runtime_policy.get("abstain_on_low_support", True))
+            raw_rag_abstained = bool(rag_body.get("abstained", False))
+            abstention_overridden = raw_rag_abstained and not abstain_policy
+            rag_abstained = raw_rag_abstained and abstain_policy
             claims = rag_body.get("claims") or []
             supported_claims = [c for c in claims if c.get("supported")]
             citation_count = len(supported_claims)
@@ -872,7 +905,8 @@ class MeshOrchestrator:
             rag_result = {
                 "answer": rag_body.get("answer", ""),
                 "abstained": rag_abstained,
-                "abstention_reason": rag_body.get("abstention_reason"),
+                "abstention_overridden_by_policy": abstention_overridden,
+                "abstention_reason": None if abstention_overridden else rag_body.get("abstention_reason"),
                 "confidence": rag_body.get("confidence", 0.0),
                 "citation_precision": rag_body.get("citation_precision", 0.0),
                 "citation_count": citation_count,
@@ -1079,6 +1113,16 @@ class MeshOrchestrator:
             status_code=final_status,
         )
 
+        safe_replay_prompt = (
+            str(clinical_result["sanitized_note"])
+            if (
+                workflow == "clinical"
+                and isinstance(clinical_result, dict)
+                and clinical_result.get("sanitized_note")
+            )
+            else sanitized_prompt
+        )
+
         result = {
             "trace_id": trace.trace_id,
             "request_id": trace.request_id,
@@ -1090,8 +1134,11 @@ class MeshOrchestrator:
             "status_code": final_status,
             "hops_executed": hops_executed,
             "total_latency_ms": round(total_ms, 3),
+            "replay_prompt": safe_replay_prompt[:320],
+            "replay_vitals": vitals,
             "firewall": {
                 "decision": fw_decision,
+                "firewall_mode": fw_mode,
                 "risk_score": fw_risk,
                 "pii_redacted": fw_pii_count,
             },
@@ -1107,24 +1154,25 @@ class MeshOrchestrator:
             "spans": spans,
         }
 
-        self.store.record_trace(
-            trace_id=trace.trace_id,
-            request_id=trace.request_id,
-            tenant_id=auth.tenant_id,
-            workflow=workflow,
-            outcome=outcome,
-            status_code=final_status,
-            total_latency_ms=total_ms,
-            firewall_decision=fw_decision,
-            inferlens_backend=inf_backend,
-            failover_triggered=failover_triggered,
-            rag_abstained=rag_abstained,
-            citation_count=citation_count,
-            clinical_case_id=clinical_case_id,
-            phi_redactions=total_phi_redactions,
-            summary=result,
-            spans=spans,
-        )
+        if record_to_store:
+            self.store.record_trace(
+                trace_id=trace.trace_id,
+                request_id=trace.request_id,
+                tenant_id=auth.tenant_id,
+                workflow=workflow,
+                outcome=outcome,
+                status_code=final_status,
+                total_latency_ms=total_ms,
+                firewall_decision=fw_decision,
+                inferlens_backend=inf_backend,
+                failover_triggered=failover_triggered,
+                rag_abstained=rag_abstained,
+                citation_count=citation_count,
+                clinical_case_id=clinical_case_id,
+                phi_redactions=total_phi_redactions,
+                summary=result,
+                spans=spans,
+            )
         yield ("done", result)
 
     async def execute_pipeline(
@@ -1143,6 +1191,7 @@ class MeshOrchestrator:
         upstream_model: str | None = None,
         upstream_base_url: str | None = None,
         upstream_api_key: str | None = None,
+        record_to_store: bool = True,
     ) -> dict[str, Any]:
         """Run the live multi-hop HTTP pipeline across Hop 1 -> Hop 2 -> Hop 3 -> Hop 4."""
         final_result: dict[str, Any] | None = None
@@ -1160,6 +1209,7 @@ class MeshOrchestrator:
             upstream_model=upstream_model,
             upstream_base_url=upstream_base_url,
             upstream_api_key=upstream_api_key,
+            record_to_store=record_to_store,
         ):
             if event_name == "done":
                 final_result = payload

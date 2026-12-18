@@ -499,6 +499,214 @@ class MeshStore:
             return json.loads(raw)
 
     @staticmethod
+    def _canonical_sha256(payload: Any) -> str:
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(encoded).hexdigest()
+
+    def record_policy_version(
+        self,
+        *,
+        tenant_id: str,
+        policy: dict[str, Any],
+        author: str = "operator",
+        rationale: str = "Policy update",
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        clean_policy = dict(policy)
+        policy_json = json.dumps(clean_policy, sort_keys=True, separators=(",", ":"), default=str)
+        policy_sha256 = self._canonical_sha256(clean_policy)
+
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                f"SELECT COALESCE(MAX(version_num), 0) FROM policy_versions WHERE tenant_id = {ph}",
+                (tenant_id,),
+            )
+            row = cur.fetchone()
+            max_ver = int(row[0] if row is not None else 0)
+            next_ver = max_ver + 1
+            policy_id = f"pol_{tenant_id}_v{next_ver}"
+
+            cur.execute(
+                f"UPDATE policy_versions SET is_active = 0 WHERE tenant_id = {ph}",
+                (tenant_id,),
+            )
+            cur.execute(
+                f"INSERT INTO policy_versions ("
+                f"version_num, policy_id, tenant_id, author, rationale, "
+                f"policy_json, policy_sha256, is_active, created_at"
+                f") VALUES ({', '.join([ph] * 9)})",
+                (
+                    next_ver,
+                    policy_id,
+                    tenant_id,
+                    author,
+                    rationale,
+                    policy_json,
+                    policy_sha256,
+                    1,
+                    now,
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+
+        return {
+            "version_num": next_ver,
+            "policy_id": policy_id,
+            "tenant_id": tenant_id,
+            "author": author,
+            "rationale": rationale,
+            "policy": clean_policy,
+            "policy_sha256": policy_sha256,
+            "is_active": True,
+            "created_at": now,
+        }
+
+    def ensure_baseline_policy(
+        self,
+        *,
+        tenant_id: str,
+        default_policy: dict[str, Any],
+    ) -> dict[str, Any]:
+        existing = self.list_policy_versions(tenant_id, limit=1)
+        if existing:
+            for item in existing:
+                if item.get("is_active"):
+                    return item
+            return existing[0]
+        return self.record_policy_version(
+            tenant_id=tenant_id,
+            policy=default_policy,
+            author="system",
+            rationale="Initial baseline mesh policy (v1)",
+        )
+
+    def list_policy_versions(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT version_num, policy_id, tenant_id, author, rationale, "
+            f"policy_json, policy_sha256, is_active, created_at "
+            f"FROM policy_versions WHERE tenant_id = {ph} "
+            f"ORDER BY version_num DESC LIMIT {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            results: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r) if not self._is_postgres else self._row_to_dict(cur, r)
+                item["is_active"] = bool(item["is_active"])
+                item["policy"] = json.loads(item.pop("policy_json"))
+                results.append(item)
+            return results
+
+    def get_policy_version(self, tenant_id: str, version_num: int) -> dict[str, Any] | None:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT version_num, policy_id, tenant_id, author, rationale, "
+            f"policy_json, policy_sha256, is_active, created_at "
+            f"FROM policy_versions WHERE tenant_id = {ph} AND version_num = {ph} LIMIT 1"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, int(version_num)))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            item = dict(row) if not self._is_postgres else self._row_to_dict(cur, row)
+            item["is_active"] = bool(item["is_active"])
+            item["policy"] = json.loads(item.pop("policy_json"))
+            return item
+
+    def rollback_policy_version(
+        self,
+        *,
+        tenant_id: str,
+        version_num: int,
+        author: str = "operator",
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        target = self.get_policy_version(tenant_id, version_num)
+        if target is None:
+            raise KeyError(f"Policy version v{version_num} not found for tenant '{tenant_id}'.")
+        reason = rationale.strip() if rationale else f"Rollback to rule v{version_num}"
+        new_ver = self.record_policy_version(
+            tenant_id=tenant_id,
+            policy=dict(target["policy"]),
+            author=author or "operator",
+            rationale=reason,
+        )
+        new_ver["rolled_back_from_version"] = int(version_num)
+        return new_ver
+
+    def record_replay_run(
+        self,
+        *,
+        replay_id: str,
+        tenant_id: str,
+        baseline_version: int,
+        candidate_policy: dict[str, Any],
+        report: dict[str, Any],
+        report_sha256: str,
+    ) -> None:
+        now = str(report.get("timestamp_utc") or datetime.now(UTC).isoformat())
+        ph = self._placeholder()
+        sql = (
+            f"INSERT INTO replay_runs ("
+            f"replay_id, tenant_id, baseline_version, candidate_policy_json, "
+            f"report_json, report_sha256, created_at"
+            f") VALUES ({', '.join([ph] * 7)})"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                sql,
+                (
+                    replay_id,
+                    tenant_id,
+                    int(baseline_version),
+                    json.dumps(candidate_policy, sort_keys=True, default=str),
+                    json.dumps(report, default=str),
+                    report_sha256,
+                    now,
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+
+    def list_replay_runs(self, tenant_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT replay_id, tenant_id, baseline_version, candidate_policy_json, "
+            f"report_json, report_sha256, created_at "
+            f"FROM replay_runs WHERE tenant_id = {ph} ORDER BY created_at DESC LIMIT {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            results: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r) if not self._is_postgres else self._row_to_dict(cur, r)
+                cand = json.loads(item.pop("candidate_policy_json"))
+                rep = json.loads(item.pop("report_json"))
+                summary = rep.get("summary") or {}
+                item["candidate_policy"] = cand
+                item["trace_source"] = rep.get("trace_source")
+                item["total_replayed"] = summary.get("total_replayed", 0)
+                item["unchanged_count"] = summary.get("unchanged_count", 0)
+                item["flipped_count"] = summary.get("flipped_count", 0)
+                item["recommendation"] = summary.get("recommendation")
+                item["report"] = rep
+                results.append(item)
+            return results
+
+    @staticmethod
     def _row_to_dict(cur: Any, row: tuple[Any, ...]) -> dict[str, Any]:
         cols = [d[0] for d in cur.description]
         return dict(zip(cols, row, strict=False))

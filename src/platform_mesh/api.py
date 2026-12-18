@@ -31,6 +31,7 @@ from platform_mesh.orchestrator import (
     MeshOrchestrator,
     _resolve_semantic_trust_plane_repo,
 )
+from platform_mesh.replay import run_policy_replay_diff, run_policy_replay_diff_stream
 from platform_mesh.storage import MeshStore
 from platform_mesh.tracing import StructuredJsonLogger, parse_or_create_trace
 
@@ -86,8 +87,24 @@ class ChaosBurstRequest(BaseModel):
 class PolicyUpdateRequest(BaseModel):
     rag_top_k: int | None = Field(default=None, ge=1, le=20)
     abstain_on_low_support: bool | None = None
-    firewall_mode: Literal["enforce", "audit"] | None = None
+    firewall_mode: Literal["enforce", "audit", "balanced", "strict"] | None = None
     clinical_escalate_red_flags: bool | None = None
+    author: str | None = Field(default=None, min_length=1, max_length=120)
+    rationale: str | None = Field(default=None, max_length=400)
+
+
+class PolicyRollbackRequest(BaseModel):
+    version_num: int = Field(..., ge=1)
+    author: str = Field(default="operator", min_length=1, max_length=120)
+    rationale: str = Field(default="", max_length=400)
+
+
+class ReplayDiffRequest(BaseModel):
+    rag_top_k: int | None = Field(default=None, ge=1, le=20)
+    abstain_on_low_support: bool | None = None
+    firewall_mode: Literal["enforce", "audit", "balanced", "strict"] | None = None
+    clinical_escalate_red_flags: bool | None = None
+    max_traces: int = Field(default=12, ge=1, le=25)
 
 
 class HitlSignRequest(BaseModel):
@@ -641,6 +658,11 @@ def create_app(
         client=http_client,
         external_llm_transport=external_llm_transport,
     )
+    for tid in cfg.tenants:
+        store.ensure_baseline_policy(
+            tenant_id=tid,
+            default_policy=orchestrator.get_policy(),
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1085,12 +1107,174 @@ def create_app(
         x_api_key: str | None = Header(default=None),
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authenticator.authenticate(
+        auth_ctx, _ = authenticator.authenticate(
             x_api_key=x_api_key,
             authorization=authorization,
             enforce_rate_limit=False,
         )
-        return orchestrator.update_policy(req.model_dump(exclude_none=True))
+        store.ensure_baseline_policy(
+            tenant_id=auth_ctx.tenant_id,
+            default_policy=orchestrator.get_policy(),
+        )
+        policy_fields = req.model_dump(
+            exclude={"author", "rationale"},
+            exclude_none=True,
+        )
+        updated = orchestrator.update_policy(policy_fields)
+        version = store.record_policy_version(
+            tenant_id=auth_ctx.tenant_id,
+            policy=updated,
+            author=req.author or auth_ctx.subject or "operator",
+            rationale=req.rationale or "Policy update",
+        )
+        metrics.record_policy_revision(tenant_id=auth_ctx.tenant_id, action="update")
+        return {**updated, "version": version}
+
+    @app.get("/v1/mesh/policy/history")
+    async def list_policy_history(
+        limit: int = Query(default=25, ge=1, le=100),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        store.ensure_baseline_policy(
+            tenant_id=auth_ctx.tenant_id,
+            default_policy=orchestrator.get_policy(),
+        )
+        versions = store.list_policy_versions(auth_ctx.tenant_id, limit=limit)
+        active = next((v for v in versions if v.get("is_active")), versions[0] if versions else None)
+        return {
+            "tenant_id": auth_ctx.tenant_id,
+            "active_version": active["version_num"] if active else 1,
+            "count": len(versions),
+            "versions": versions,
+        }
+
+    @app.post("/v1/mesh/policy/rollback")
+    async def rollback_policy(
+        req: PolicyRollbackRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        store.ensure_baseline_policy(
+            tenant_id=auth_ctx.tenant_id,
+            default_policy=orchestrator.get_policy(),
+        )
+        try:
+            restored_ver = store.rollback_policy_version(
+                tenant_id=auth_ctx.tenant_id,
+                version_num=req.version_num,
+                author=req.author or auth_ctx.subject or "operator",
+                rationale=req.rationale,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        updated = orchestrator.update_policy(restored_ver["policy"])
+        metrics.record_policy_revision(tenant_id=auth_ctx.tenant_id, action="rollback")
+        return {
+            **updated,
+            "rolled_back_from_version": req.version_num,
+            "version": restored_ver,
+        }
+
+    @app.post("/v1/mesh/replay/diff")
+    async def replay_policy_diff(
+        req: ReplayDiffRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        candidate = req.model_dump(exclude={"max_traces"}, exclude_none=True)
+        report = await run_policy_replay_diff(
+            orchestrator,
+            auth_ctx.tenant_id,
+            candidate,
+            max_traces=req.max_traces,
+            auth=auth_ctx,
+        )
+        return JSONResponse(
+            status_code=200,
+            content=report,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/replay/diff/stream")
+    async def replay_policy_diff_stream(
+        req: ReplayDiffRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        candidate = req.model_dump(exclude={"max_traces"}, exclude_none=True)
+
+        async def _replay_gen() -> AsyncIterator[str]:
+            async for event_name, payload in run_policy_replay_diff_stream(
+                orchestrator,
+                auth_ctx.tenant_id,
+                candidate,
+                max_traces=req.max_traces,
+                auth=auth_ctx,
+            ):
+                yield _sse_frame(event_name, payload)
+
+        return StreamingResponse(
+            _replay_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/replay/history")
+    async def list_replay_history(
+        limit: int = Query(default=20, ge=1, le=100),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        runs = store.list_replay_runs(auth_ctx.tenant_id, limit=limit)
+        return {
+            "tenant_id": auth_ctx.tenant_id,
+            "count": len(runs),
+            "runs": runs,
+        }
 
     @app.get("/v1/mesh/hitl/queue")
     async def hitl_queue(

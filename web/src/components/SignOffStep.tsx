@@ -4,7 +4,12 @@ import {
   consumeSsePost,
   HitlCase,
   MultiRoleSignoffs,
+  PolicyHistoryResponse,
+  PolicyVersionRecord,
+  ReplayDiffReport,
+  ReplayTraceComparison,
   RoleSignoffItem,
+  RuntimePolicy,
   SseEvent,
   VaultVerifyResult,
 } from '../api';
@@ -26,6 +31,27 @@ const DEFAULT_RATIONALES: Record<RoleSignoffItem['role_id'], string> = {
   clinical_lead: 'Immediate cardiac evaluation and attending physician review ordered; autonomous discharge overridden.',
   compliance_officer: 'Confirmed tamper-evident Merkle audit chain is intact and ready for 21 CFR Part 11 export.',
 };
+
+const OUTCOME_PLAIN: Record<string, string> = {
+  BLOCKED_BY_FIREWALL: 'Blocked at door',
+  ABSTAINED: 'Held (low evidence)',
+  GROUNDED: 'Answered with sources',
+  CLINICAL_QUEUED: 'Queued for doctor',
+  CLINICAL_ESCALATED: 'Escalated urgently',
+  COMPLETED: 'Answered',
+};
+
+function formatOutcome(code: string, techMode: boolean): string {
+  if (techMode) return code;
+  return OUTCOME_PLAIN[code] ?? code;
+}
+
+function formatRecommendation(code: string, techMode: boolean): string {
+  if (techMode) return code;
+  if (code === 'SAFE_TO_PROMOTE') return 'Safe to apply — zero outcomes changed';
+  if (code === 'HIGH_IMPACT_BLOCK') return 'High impact — review changed blocks first';
+  return 'Review changed outcomes before applying';
+}
 
 export const SignOffStep: React.FC<SignOffStepProps> = ({
   apiKey,
@@ -54,6 +80,38 @@ export const SignOffStep: React.FC<SignOffStepProps> = ({
   const [flyStage, setFlyStage] = useState<string | null>(null);
   const [flyResult, setFlyResult] = useState<Record<string, unknown> | null>(null);
 
+  // Policy Versioning, Rollback & Live Replay Diff state
+  const [policyVersions, setPolicyVersions] = useState<PolicyVersionRecord[]>([]);
+  const [activeVersionNum, setActiveVersionNum] = useState<number>(1);
+  const [candFirewall, setCandFirewall] = useState<'balanced' | 'strict'>('strict');
+  const [candTopK, setCandTopK] = useState<number>(5);
+  const [candAbstain, setCandAbstain] = useState<boolean>(true);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyFeedback, setPolicyFeedback] = useState<string | null>(null);
+  const [replayBusy, setReplayBusy] = useState(false);
+  const [replayProgress, setReplayProgress] = useState<string | null>(null);
+  const [replayLiveRows, setReplayLiveRows] = useState<ReplayTraceComparison[]>([]);
+  const [replayReport, setReplayReport] = useState<ReplayDiffReport | null>(null);
+  const [replayTableOpen, setReplayTableOpen] = useState(false);
+
+  const loadPolicyHistory = async () => {
+    try {
+      const [hist, curPol] = await Promise.all([
+        apiJson<PolicyHistoryResponse>('/v1/mesh/policy/history', apiKey),
+        apiJson<RuntimePolicy>('/v1/mesh/policy', apiKey),
+      ]);
+      setPolicyVersions(hist.versions ?? []);
+      setActiveVersionNum(hist.active_version ?? 1);
+      if (typeof curPol.rag_top_k === 'number') setCandTopK(curPol.rag_top_k);
+      if (typeof curPol.abstain_on_low_support === 'boolean') {
+        setCandAbstain(curPol.abstain_on_low_support);
+      }
+      setCandFirewall(curPol.firewall_mode === 'strict' ? 'strict' : 'balanced');
+    } catch {
+      // Non-fatal; keep defaults
+    }
+  };
+
   const loadQueueAndVault = async (preferCaseId?: string) => {
     try {
       const [qRes, vRes] = await Promise.all([
@@ -79,6 +137,7 @@ export const SignOffStep: React.FC<SignOffStepProps> = ({
 
   useEffect(() => {
     loadQueueAndVault();
+    loadPolicyHistory();
   }, [apiKey]);
 
   const selectCase = async (cid: string) => {
@@ -215,6 +274,112 @@ export const SignOffStep: React.FC<SignOffStepProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setFlyBusy(false);
+    }
+  };
+
+  const runPolicyReplay = async () => {
+    setReplayBusy(true);
+    setReplayProgress('Starting live replay…');
+    setReplayLiveRows([]);
+    setPolicyFeedback(null);
+    setError(null);
+    try {
+      await consumeSsePost(
+        '/v1/mesh/replay/diff/stream',
+        apiKey,
+        {
+          firewall_mode: candFirewall,
+          rag_top_k: candTopK,
+          abstain_on_low_support: candAbstain,
+          max_traces: 12,
+        },
+        (ev: SseEvent) => {
+          if (ev.event === 'replay_started') {
+            const total = Number(ev.data.total_traces ?? 0);
+            setReplayProgress(`Replaying 0 of ${total} past questions…`);
+          } else if (ev.event === 'trace_replayed') {
+            const doneCount = Number(ev.data.completed ?? 0);
+            const total = Number(ev.data.total_traces ?? 0);
+            setReplayProgress(`Replaying ${doneCount} of ${total} past questions…`);
+            setReplayLiveRows((prev) => [...prev, ev.data as unknown as ReplayTraceComparison]);
+          } else if (ev.event === 'done') {
+            setReplayReport(ev.data as unknown as ReplayDiffReport);
+            setReplayProgress(null);
+            setReplayTableOpen(true);
+          }
+        }
+      );
+      onRefreshOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReplayBusy(false);
+    }
+  };
+
+  const applyCandidatePolicy = async () => {
+    setPolicyBusy(true);
+    setPolicyFeedback(null);
+    setError(null);
+    try {
+      const res = await apiJson<RuntimePolicy & { version?: PolicyVersionRecord }>(
+        '/v1/mesh/policy',
+        apiKey,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            firewall_mode: candFirewall,
+            rag_top_k: candTopK,
+            abstain_on_low_support: candAbstain,
+            author: 'desk-operator',
+            rationale: `Updated rule: firewall=${candFirewall}, top_k=${candTopK}, hold_low_evidence=${candAbstain}`,
+          }),
+        }
+      );
+      const verNum = res.version?.version_num;
+      setPolicyFeedback(
+        verNum
+          ? `Applied Rule v${verNum} (${candFirewall} guard, ${candTopK} matches, ${candAbstain ? 'hold low evidence' : 'allow draft'}).`
+          : 'Applied new rule.'
+      );
+      await loadPolicyHistory();
+      onRefreshOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const restorePolicyVersion = async (versionNum: number) => {
+    setPolicyBusy(true);
+    setPolicyFeedback(null);
+    setError(null);
+    try {
+      const res = await apiJson<RuntimePolicy & { version?: PolicyVersionRecord }>(
+        '/v1/mesh/policy/rollback',
+        apiKey,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            version_num: versionNum,
+            author: 'desk-operator',
+            rationale: `Restored Rule v${versionNum} from Step 4 history`,
+          }),
+        }
+      );
+      const newVer = res.version?.version_num;
+      setPolicyFeedback(
+        newVer
+          ? `Restored Rule v${versionNum} as new active Rule v${newVer} (full history preserved).`
+          : `Restored Rule v${versionNum}.`
+      );
+      await loadPolicyHistory();
+      onRefreshOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPolicyBusy(false);
     }
   };
 
@@ -586,6 +751,313 @@ export const SignOffStep: React.FC<SignOffStepProps> = ({
               CPU preference smoke run — verifies dataset hygiene and reward direction in seconds, not a full GPU model fine-tune.
             </p>
           </div>
+        </div>
+      </div>
+
+      {/* Editorial Double-Hairline Divider -> Policy Versioning, Rollback & Live Replay Diff */}
+      <hr className="editorial-divider" />
+
+      <div className="plate" data-testid="policy-replay-section">
+        <div className="plate__head">
+          <div>
+            <p className="hero-kicker" style={{ marginBottom: 4 }}>
+              {techMode
+                ? 'IMMUTABLE POLICY REGISTRY · 1-CLICK ROLLBACK · LIVE TRACE REPLAY DIFF'
+                : 'BEFORE YOU CHANGE A RULE: REPLAY PAST TRAFFIC'}
+            </p>
+            <h2 className="plate__title">
+              {techMode
+                ? 'Policy version registry & non-destructive trace replay diff'
+                : 'Test a rule change on past questions before turning it on'}
+            </h2>
+            <p className="plate__sub">
+              Every rule change is saved as an immutable version. Replay past questions side-by-side without changing the live rule, or restore any prior version in one click.
+            </p>
+          </div>
+          <span className="status-chip state-verified" data-testid="active-policy-version-badge">
+            ● Rule v{activeVersionNum} · active
+          </span>
+        </div>
+
+        {/* Policy Version History Strip */}
+        <div className="policy-history-strip" data-testid="policy-history-strip">
+          {policyVersions.slice(0, 4).map((ver) => (
+            <div
+              key={`${ver.tenant_id}-v${ver.version_num}`}
+              className={`policy-version-card ${ver.is_active ? 'state-verified' : 'state-waiting'}`}
+            >
+              <div>
+                <div className="policy-version-card__head">
+                  <strong>
+                    Rule v{ver.version_num}
+                    {ver.is_active ? ' · active' : ''}
+                  </strong>
+                  <span className="status-chip state-verified">
+                    {techMode
+                      ? `${ver.policy.firewall_mode} · k=${ver.policy.rag_top_k}`
+                      : ver.policy.firewall_mode === 'strict'
+                      ? 'Strict guard'
+                      : 'Balanced guard'}
+                  </span>
+                </div>
+                <p className="policy-version-card__meta" style={{ marginTop: 6 }}>
+                  {ver.rationale}
+                </p>
+                {techMode && (
+                  <p
+                    className="policy-version-card__meta"
+                    style={{ fontFamily: 'var(--font-mono)', marginTop: 4 }}
+                  >
+                    sha256: {ver.policy_sha256.slice(0, 12)}… · by {ver.author}
+                  </p>
+                )}
+              </div>
+              {!ver.is_active && (
+                <button
+                  type="button"
+                  className="btn-ink"
+                  data-testid={`restore-policy-v${ver.version_num}`}
+                  disabled={policyBusy}
+                  onClick={() => restorePolicyVersion(ver.version_num)}
+                >
+                  Restore this version
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Candidate Rule Controls */}
+        <div className="policy-controls-grid">
+          <div className="field-group" style={{ marginBottom: 0 }}>
+            <label htmlFor="cand-firewall-mode">
+              {techMode ? 'firewall_mode' : 'Firewall strictness'}
+            </label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                id="cand-firewall-mode"
+                className={`btn-ink ${candFirewall === 'balanced' ? 'is-selected' : ''}`}
+                style={{ flex: 1 }}
+                aria-pressed={candFirewall === 'balanced'}
+                onClick={() => setCandFirewall('balanced')}
+              >
+                {techMode ? 'balanced' : 'Balanced'}
+              </button>
+              <button
+                type="button"
+                className={`btn-ink ${candFirewall === 'strict' ? 'is-selected' : ''}`}
+                style={{ flex: 1 }}
+                aria-pressed={candFirewall === 'strict'}
+                onClick={() => setCandFirewall('strict')}
+              >
+                {techMode ? 'strict' : 'Strict'}
+              </button>
+            </div>
+          </div>
+
+          <div className="field-group" style={{ marginBottom: 0 }}>
+            <label htmlFor="cand-top-k">
+              {techMode ? 'rag_top_k (source matches)' : 'Minimum source matches'}
+            </label>
+            <select
+              id="cand-top-k"
+              className="field-input"
+              value={candTopK}
+              onChange={(e) => setCandTopK(Number(e.target.value))}
+            >
+              <option value={2}>2 source passages</option>
+              <option value={3}>3 source passages</option>
+              <option value={5}>5 source passages (default)</option>
+              <option value={8}>8 source passages</option>
+            </select>
+          </div>
+
+          <div className="field-group" style={{ marginBottom: 0 }}>
+            <label htmlFor="cand-abstain-toggle">
+              {techMode ? 'abstain_on_low_support' : 'Low-evidence answers'}
+            </label>
+            <button
+              type="button"
+              id="cand-abstain-toggle"
+              className={`btn-ink ${candAbstain ? 'is-selected' : ''}`}
+              style={{ width: '100%' }}
+              aria-pressed={candAbstain}
+              onClick={() => setCandAbstain((v) => !v)}
+            >
+              {candAbstain
+                ? techMode
+                  ? 'Abstain: ON (hold low support)'
+                  : 'Hold low-evidence answers: ON'
+                : techMode
+                ? 'Abstain: OFF (emit draft)'
+                : 'Hold low-evidence answers: OFF'}
+            </button>
+          </div>
+        </div>
+
+        <div className="hero-actions">
+          <button
+            type="button"
+            className="btn-ink is-selected"
+            data-testid="replay-diff-btn"
+            disabled={replayBusy}
+            onClick={runPolicyReplay}
+          >
+            {replayBusy
+              ? replayProgress ?? 'Replaying…'
+              : techMode
+              ? 'Run Live Replay Diff (SSE)'
+              : 'Replay past questions'}
+          </button>
+          <button
+            type="button"
+            className="btn-ink"
+            data-testid="apply-policy-btn"
+            disabled={policyBusy}
+            onClick={applyCandidatePolicy}
+          >
+            {policyBusy
+              ? 'Saving rule…'
+              : techMode
+              ? 'Promote Candidate Policy'
+              : 'Apply new rule'}
+          </button>
+        </div>
+
+        {policyFeedback && (
+          <div
+            className="plate state-verified"
+            style={{ marginTop: 12 }}
+            data-testid="policy-feedback"
+          >
+            {policyFeedback}
+          </div>
+        )}
+
+        {/* Impact Summary & Expandable Before/After Table */}
+        {replayReport ? (
+          <div data-testid="replay-diff-summary">
+            <div className="replay-impact-bar state-verified">
+              <div style={{ fontSize: 15, fontWeight: 600 }}>
+                {replayReport.summary.total_replayed} replayed ·{' '}
+                {replayReport.summary.unchanged_count} unchanged ·{' '}
+                {replayReport.summary.flipped_count} outcomes changed
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span className="status-chip state-waiting">
+                  {techMode
+                    ? replayReport.trace_source
+                    : replayReport.trace_source === 'stored_tenant_traces'
+                    ? 'Past desk questions'
+                    : 'Canonical sample set'}
+                </span>
+                <span
+                  className={`status-chip ${
+                    replayReport.summary.recommendation === 'SAFE_TO_PROMOTE'
+                      ? 'state-verified'
+                      : replayReport.summary.recommendation === 'HIGH_IMPACT_BLOCK'
+                      ? 'state-conflict'
+                      : 'state-waiting'
+                  }`}
+                >
+                  {formatRecommendation(replayReport.summary.recommendation, techMode)}
+                </span>
+              </div>
+            </div>
+
+            <div className="hero-actions" style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn-ink"
+                data-testid="toggle-replay-table-btn"
+                aria-expanded={replayTableOpen}
+                onClick={() => setReplayTableOpen((o) => !o)}
+              >
+                {replayTableOpen
+                  ? 'Hide per-question comparison'
+                  : `Show per-question comparison (${replayReport.traces.length})`}
+              </button>
+              {techMode && (
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 14,
+                    color: 'var(--muted)',
+                  }}
+                >
+                  report_sha256: {replayReport.report_sha256.slice(0, 16)}…
+                </span>
+              )}
+            </div>
+
+            {replayTableOpen && (
+              <div className="replay-table-wrap">
+                <table className="replay-table">
+                  <thead>
+                    <tr>
+                      <th>Question</th>
+                      <th>Before (Rule v{replayReport.baseline_version})</th>
+                      <th>After (Candidate)</th>
+                      <th>Change</th>
+                      <th>Latency Δ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {replayReport.traces.map((row) => (
+                      <tr
+                        key={`${replayReport.replay_id}-${row.index}`}
+                        className={row.flipped ? 'is-flipped' : ''}
+                      >
+                        <td>{row.label}</td>
+                        <td>{formatOutcome(row.baseline_outcome, techMode)}</td>
+                        <td>{formatOutcome(row.candidate_outcome, techMode)}</td>
+                        <td>
+                          {row.flipped
+                            ? techMode
+                              ? row.flip_direction
+                              : 'Changed'
+                            : 'Unchanged'}
+                        </td>
+                        <td style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
+                          {row.latency_delta_ms >= 0 ? '+' : ''}
+                          {row.latency_delta_ms.toFixed(1)} ms
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : replayLiveRows.length > 0 ? (
+          <div className="plate state-waiting" style={{ marginTop: 14 }}>
+            <strong>{replayProgress ?? 'Replaying past questions…'}</strong>
+            <p style={{ margin: '4px 0 0', fontSize: 14, color: 'var(--muted)' }}>
+              Completed {replayLiveRows.length} comparisons so far.
+            </p>
+          </div>
+        ) : (
+          <div className="plate state-unrun" style={{ marginTop: 14 }}>
+            <strong>No replay run yet</strong>
+            <p style={{ margin: '4px 0 0', fontSize: 14, color: 'var(--muted)' }}>
+              Pick a candidate rule above and click &ldquo;Replay past questions&rdquo; to see exactly which answers would change before applying.
+            </p>
+          </div>
+        )}
+
+        <div className="boundary-box" style={{ marginTop: 14 }}>
+          <h3 className="boundary-box__title">What this does not show</h3>
+          <ul>
+            {(
+              replayReport?.what_this_does_not_show ?? [
+                'Replaying past traffic measures impact on previously seen prompts; it cannot predict novel zero-day phrasing or future topic drift.',
+                'When fewer than 3 stored tenant traces exist, replay uses a 6-prompt canonical sample set rather than production volume.',
+              ]
+            ).map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
         </div>
       </div>
     </section>

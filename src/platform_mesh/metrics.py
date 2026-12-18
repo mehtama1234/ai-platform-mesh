@@ -96,6 +96,18 @@ class MetricsRegistry:
                 "gauge",
                 "Latest per-family pass ratio (0.0 to 1.0) from the 24-probe release gate.",
             ),
+            "platform_mesh_policy_revisions_total": (
+                "counter",
+                "Total immutable policy revisions recorded (updates and rollbacks).",
+            ),
+            "platform_mesh_replay_diffs_total": (
+                "counter",
+                "Total live historical trace replay diff runs executed.",
+            ),
+            "platform_mesh_replay_flips_total": (
+                "counter",
+                "Total individual trace outcomes that flipped during policy replay diffs.",
+            ),
         }
 
     def inc_counter(self, name: str, labels: dict[str, str], amount: float = 1.0) -> None:
@@ -200,6 +212,30 @@ class MetricsRegistry:
                 float(ratio),
             )
 
+    def record_policy_revision(self, *, tenant_id: str, action: str = "update") -> None:
+        self.inc_counter(
+            "platform_mesh_policy_revisions_total",
+            {"tenant_id": tenant_id, "action": action},
+        )
+
+    def record_replay_diff(
+        self,
+        *,
+        tenant_id: str,
+        recommendation: str,
+        flipped_count: int = 0,
+    ) -> None:
+        self.inc_counter(
+            "platform_mesh_replay_diffs_total",
+            {"tenant_id": tenant_id, "recommendation": recommendation},
+        )
+        if flipped_count > 0:
+            self.inc_counter(
+                "platform_mesh_replay_flips_total",
+                {"tenant_id": tenant_id},
+                amount=float(flipped_count),
+            )
+
     def snapshot_summary(self) -> dict[str, Any]:
         """Compact JSON summary for the Signal-Desk console UI."""
         with self._lock:
@@ -235,6 +271,9 @@ class MetricsRegistry:
                 "audit_events_total": int(_sum_counter("platform_mesh_audit_events_total")),
                 "flywheel_runs_total": int(_sum_counter("platform_mesh_flywheel_runs_total")),
                 "release_gate_runs_total": int(_sum_counter("platform_mesh_release_gate_runs_total")),
+                "policy_revisions_total": int(_sum_counter("platform_mesh_policy_revisions_total")),
+                "replay_diffs_total": int(_sum_counter("platform_mesh_replay_diffs_total")),
+                "replay_flips_total": int(_sum_counter("platform_mesh_replay_flips_total")),
                 "hops": hop_stats,
             }
 

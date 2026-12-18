@@ -55,8 +55,68 @@ export interface MetricsSnapshot {
 export interface RuntimePolicy {
   rag_top_k: number;
   abstain_on_low_support: boolean;
-  firewall_mode: 'enforce' | 'audit';
+  firewall_mode: 'enforce' | 'audit' | 'balanced' | 'strict';
   clinical_escalate_red_flags: boolean;
+}
+
+export interface PolicyVersionRecord {
+  version_num: number;
+  policy_id: string;
+  tenant_id: string;
+  author: string;
+  rationale: string;
+  policy: RuntimePolicy;
+  policy_sha256: string;
+  is_active: boolean;
+  created_at: string;
+  rolled_back_from_version?: number;
+}
+
+export interface PolicyHistoryResponse {
+  tenant_id: string;
+  active_version: number;
+  count: number;
+  versions: PolicyVersionRecord[];
+}
+
+export interface ReplayTraceComparison {
+  index: number;
+  source_trace_id: string;
+  label: string;
+  workflow: string;
+  prompt_preview: string;
+  baseline_outcome: string;
+  candidate_outcome: string;
+  flipped: boolean;
+  flip_direction: string;
+  baseline_latency_ms: number;
+  candidate_latency_ms: number;
+  latency_delta_ms: number;
+  baseline_citations: number;
+  candidate_citations: number;
+}
+
+export interface ReplayDiffReport {
+  replay_id: string;
+  tenant_id: string;
+  timestamp_utc: string;
+  trace_source: 'stored_tenant_traces' | 'canonical_seed_traces' | string;
+  baseline_version: number;
+  baseline_policy: RuntimePolicy;
+  candidate_policy: RuntimePolicy;
+  summary: {
+    total_replayed: number;
+    unchanged_count: number;
+    flipped_count: number;
+    newly_blocked: number;
+    newly_unblocked: number;
+    newly_abstained: number;
+    newly_grounded: number;
+    recommendation: 'SAFE_TO_PROMOTE' | 'REVIEW_FLIPS' | 'HIGH_IMPACT_BLOCK' | string;
+  };
+  traces: ReplayTraceComparison[];
+  what_this_does_not_show: string[];
+  report_sha256: string;
 }
 
 export interface OverviewPayload {

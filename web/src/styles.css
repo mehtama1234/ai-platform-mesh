@@ -1220,6 +1220,112 @@ pre,
   }
 }
 
+/* Step 4 — Policy Versioning, Rollback & Live Replay Diff */
+.editorial-divider {
+  border: 0;
+  border-top: 3px double var(--line-strong);
+  margin: 28px 0 22px;
+}
+
+.policy-history-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: stretch;
+  margin-bottom: 16px;
+}
+
+.policy-version-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: var(--paper);
+  min-width: 220px;
+  flex: 1 1 240px;
+}
+
+.policy-version-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.policy-version-card__meta {
+  font-family: var(--font-body);
+  font-size: 14px;
+  color: var(--muted);
+  margin: 0;
+}
+
+.policy-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.replay-impact-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: var(--sand);
+  margin-top: 14px;
+}
+
+.replay-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 12px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--paper);
+}
+
+.replay-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-body);
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.replay-table th,
+.replay-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  font-size: 14px;
+}
+
+.replay-table th {
+  font-family: var(--font-label);
+  font-weight: 600;
+  background: var(--sand);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.replay-table tr.is-flipped td {
+  background: var(--sand);
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .policy-controls-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

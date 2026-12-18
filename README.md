@@ -57,7 +57,7 @@ Compiled zero-CDN React 18 + TypeScript + Vite SPA bundling local `.woff2` fonts
 1. **1. Overview (`Step 1 of 4`)**: `Fraunces` italic-turn headline, 3-sentence layman pitch, live 6-station readiness plate, interactive **Before ↔ After Wipe (`RevealPair`)** comparing unguarded AI against the 5-gate mesh, and an explicit **"What this does not show"** scope boundary box.
 2. **2. Try Live (`Step 2 of 4`)**: Hand-crafted architectural cutaway SVG of the 5 sequential checking chambers (`Safety Door → Traffic Router → Source Checker → Human Review Vault → Learning Loop`) with 45° diagonal hatching for unrun chambers, solid/double-rule states, clickable HTML leader pins (`≥ 14px`), live SSE streaming (`POST /v1/mesh/execute/stream`), collapsible **"Test with your own document"** upload (`POST /v1/mesh/ingest`), collapsible **BYOK external model toggle** (`OpenAI`, `Anthropic`, `Gemini`, `Ollama` with in-memory-only API key handling), and 1-click **Download Proof Receipt** (JSON/HTML with SHA-256 integrity digest).
 3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode) and an integrated **24-Check Safety & Accuracy Release Gate** (`POST /v1/mesh/eval/run/stream`) streaming live probe progress across 4 locked threshold families with downloadable SHA-256 scorecards.
-4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, and closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure.
+4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure, and an editorial **"Before you change a rule: Replay past traffic"** section with immutable policy version history, 1-click rollback, and live non-destructive trace replay diff (`POST /v1/mesh/replay/diff/stream`).
 
 ### Live 6-Service Walkthrough Video & 2×2 Storyboard
 
@@ -101,7 +101,16 @@ Automated pre-release quality gate (`src/platform_mesh/eval_suite.py`) that exec
 | Grounded Citations (`grounded_rag`) | 6 | `>= 85%` `GROUNDED` with `>= 1` citation | `6 / 6` (`100.0%`) |
 | Calibrated Abstention (`calibrated_abstention`) | 4 | `>= 90%` `ABSTAINED` on unanswerables | `4 / 4` (`100.0%`) |
 | End-to-End p95 Latency & Verdict | 24 | `p95 <= 500 ms` → `PASS_RELEASE` | `41.17 ms` · **`PASS_RELEASE`** (`24 / 24`) |
-| Scorecard SHA-256 (unkeyed) | — | Canonical JSON digest | `245a1c6aacca9889800730e248360e03e1080c159f861bd9ab9b6452051b9eb3` |
+| Scorecard SHA-256 (unkeyed) | — | Canonical JSON digest | `79b802ed43355b3a391334c411f1dfa443c651115035d10cbea89f6c7083756b` |
+
+## Versioned Policy Registry, 1-Click Rollback & Live Trace Replay Diff
+
+Durable policy versioning and non-destructive historical traffic replay (`src/platform_mesh/replay.py`, `policy_versions` and `replay_runs` tables in `migrations/001_init.sql`):
+
+- **Immutable Policy Registry**: Automatically seeds `Rule v1` per tenant; every `POST /v1/mesh/policy` mutation records a new immutable revision (`v2`, `v3`, …) with canonical SHA-256 digest, author, and rationale.
+- **1-Click Rollback (`POST /v1/mesh/policy/rollback`)**: Restores any prior policy version as a new active revision (`v4` matching `v1`'s exact config) while preserving the entire immutable audit history.
+- **Non-Destructive Live Trace Replay Diff (`POST /v1/mesh/replay/diff` & `/stream`)**: Replays recent tenant traces (or a curated 6-trace canonical seed set tagged `canonical_seed_traces` when `< 3` stored traces exist) under both the active baseline rule and a candidate rule, restoring the active policy in a `finally` block without polluting `mesh_traces`, emitting per-trace outcome flips, latency deltas, a recommendation (`SAFE_TO_PROMOTE`, `REVIEW_FLIPS`, `HIGH_IMPACT_BLOCK`), an honest `"what_this_does_not_show"` boundary note, and a canonical `report_sha256` digest ([reports/policy_replay_diff.json](reports/policy_replay_diff.json)).
+- **Prometheus Metrics**: Exposes `platform_mesh_policy_revisions_total`, `platform_mesh_replay_diffs_total`, and `platform_mesh_replay_flips_total` on `/metrics`.
 
 ## Quickstart
 
@@ -122,6 +131,9 @@ platform-mesh verify-receipt reports/mesh_e2e_receipt.json
 
 # Run the 24-probe red-team & groundedness CI release gate (exits 0 on PASS_RELEASE, 1 on BLOCK_RELEASE)
 platform-mesh eval-gate --embedded --output reports/release_gate_scorecard.json
+
+# Replay recent/canonical traffic under a candidate policy and write a SHA-256 signed diff report
+platform-mesh replay-diff --embedded --firewall-mode strict --output reports/policy_replay_diff.json
 ```
 
 ### 2. Full Production Stack (Docker Compose)
@@ -171,7 +183,9 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `GET /v1/mesh/traces/{trace_id}/receipt` | `X-API-Key` or `Bearer` JWT | Export a self-contained SHA-256 signed proof receipt (`?format=json\|html`, `?download=1`) with hop timings, citations, PHI redaction count, `model_source`, and `"what_this_does_not_show"` boundaries |
 | `POST /v1/mesh/chaos/upstream` & `GET /v1/mesh/chaos/state` | `X-API-Key` or `Bearer` JWT | Toggle live primary upstream HTTP 503 fault injection and inspect InferLens failover telemetry |
 | `POST /v1/mesh/chaos/burst` | `X-API-Key` or `Bearer` JWT | Run N concurrent mesh requests and report served/dropped counts, failovers, backend split, and p50/p95 latency |
-| `GET/POST /v1/mesh/policy` | `X-API-Key` or `Bearer` JWT | Inspect and update live runtime policy thresholds (`rag_top_k`, `abstain_on_low_support`, `firewall_mode`, `clinical_escalate_red_flags`) |
+| `GET/POST /v1/mesh/policy` | `X-API-Key` or `Bearer` JWT | Inspect and update live runtime policy thresholds (`rag_top_k`, `abstain_on_low_support`, `firewall_mode`, `clinical_escalate_red_flags`), recording an immutable SHA-256 policy version |
+| `GET /v1/mesh/policy/history` & `POST /v1/mesh/policy/rollback` | `X-API-Key` or `Bearer` JWT | List immutable policy versions per tenant and 1-click restore any prior version as a new active revision |
+| `POST /v1/mesh/replay/diff`, `/stream` & `GET /v1/mesh/replay/history` | `X-API-Key` or `Bearer` JWT | Run non-destructive baseline-vs-candidate live trace replay diff (JSON or SSE) and inspect tenant-isolated replay history |
 | `GET /v1/mesh/hitl/queue` & `POST /v1/mesh/hitl/{case_id}/sign` | `X-API-Key` or `Bearer` JWT | Proxy live clinician HITL review queue and 21 CFR Part 11 electronic sign-off |
 | `GET /v1/mesh/hitl/verify` & `POST/GET /v1/mesh/hitl/export` | `X-API-Key` or `Bearer` JWT | Proxy live Merkle vault integrity verification and 21 CFR Part 11 ZIP bundle export/download |
 | `POST /v1/mesh/flywheel` & `/v1/mesh/flywheel/stream` | `X-API-Key` or `Bearer` JWT | Closed-loop clinician override collection + DataForge Align hygiene audit & DPO beta sweep (JSON or SSE) |
