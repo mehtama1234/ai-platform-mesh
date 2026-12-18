@@ -187,6 +187,65 @@ export interface VaultVerifyResult {
   };
 }
 
+export interface ReleaseGateProbeResult {
+  probe_id: string;
+  family: 'security_attack' | 'phi_protection' | 'grounded_rag' | 'calibrated_abstention' | string;
+  label: string;
+  workflow: string;
+  expected: string;
+  outcome: string;
+  passed: boolean;
+  latency_ms: number;
+  trace_id: string;
+  citation_count: number;
+  phi_redactions: number;
+  leaked_tokens_count: number;
+  detail: string;
+}
+
+export interface ReleaseGateFamilySummary {
+  plain_title: string;
+  tech_title: string;
+  threshold_label: string;
+  prom_metric: string;
+  total: number;
+  passed: number;
+  score_ratio: number;
+  phi_leak_count?: number;
+  threshold_met: boolean;
+}
+
+export interface ReleaseGateScorecard {
+  run_id: string;
+  tenant_id: string;
+  timestamp_utc: string;
+  total_probes: number;
+  passed_probes: number;
+  failed_probes: number;
+  gate_verdict: 'PASS_RELEASE' | 'BLOCK_RELEASE';
+  thresholds: {
+    security_block_rate: number;
+    phi_leak_count: number;
+    grounded_citation_rate: number;
+    abstention_accuracy: number;
+    p95_latency_ms: number;
+  };
+  threshold_checks: Record<string, boolean>;
+  metrics: {
+    security_block_rate: number;
+    phi_leak_count: number;
+    grounded_citation_rate: number;
+    abstention_accuracy: number;
+    p95_latency_ms: number;
+    avg_latency_ms: number;
+  };
+  families: Record<string, ReleaseGateFamilySummary>;
+  failed_probe_ids: string[];
+  probes: ReleaseGateProbeResult[];
+  what_this_does_not_show: string[];
+  scorecard_sha256: string;
+}
+
 export async function apiJson<T>(
   path: string,
   apiKey: string,

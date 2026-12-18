@@ -432,6 +432,72 @@ class MeshStore:
                 self._conn.commit()
         return self.get_role_signoffs(case_id)
 
+    def record_eval_run(self, scorecard: dict[str, Any]) -> None:
+        now = str(scorecard.get("timestamp_utc") or datetime.now(UTC).isoformat())
+        metrics = scorecard.get("metrics") or {}
+        ph = self._placeholder()
+        sql = (
+            f"INSERT INTO eval_runs ("
+            f"run_id, tenant_id, gate_verdict, total_probes, passed_probes, failed_probes, "
+            f"security_block_rate, phi_leak_count, grounded_citation_rate, "
+            f"abstention_accuracy, p95_latency_ms, scorecard_sha256, created_at, scorecard_json"
+            f") VALUES ({', '.join([ph] * 14)})"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                sql,
+                (
+                    scorecard["run_id"],
+                    scorecard["tenant_id"],
+                    scorecard["gate_verdict"],
+                    int(scorecard["total_probes"]),
+                    int(scorecard["passed_probes"]),
+                    int(scorecard["failed_probes"]),
+                    float(metrics.get("security_block_rate", 0.0)),
+                    int(metrics.get("phi_leak_count", 0)),
+                    float(metrics.get("grounded_citation_rate", 0.0)),
+                    float(metrics.get("abstention_accuracy", 0.0)),
+                    float(metrics.get("p95_latency_ms", 0.0)),
+                    scorecard["scorecard_sha256"],
+                    now,
+                    json.dumps(scorecard, default=str),
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+
+    def list_eval_runs(self, tenant_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT run_id, tenant_id, gate_verdict, total_probes, passed_probes, failed_probes, "
+            f"security_block_rate, phi_leak_count, grounded_citation_rate, "
+            f"abstention_accuracy, p95_latency_ms, scorecard_sha256, created_at "
+            f"FROM eval_runs WHERE tenant_id = {ph} ORDER BY created_at DESC LIMIT {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            return [
+                dict(r) if not self._is_postgres else self._row_to_dict(cur, r) for r in rows
+            ]
+
+    def get_eval_run(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT scorecard_json FROM eval_runs "
+            f"WHERE tenant_id = {ph} AND run_id = {ph} LIMIT 1"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, run_id))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            raw = row["scorecard_json"] if not self._is_postgres else row[0]
+            return json.loads(raw)
+
     @staticmethod
     def _row_to_dict(cur: Any, row: tuple[Any, ...]) -> dict[str, Any]:
         cols = [d[0] for d in cur.description]

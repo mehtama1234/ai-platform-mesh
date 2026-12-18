@@ -43,3 +43,5 @@ jobs:
         run: uv run ruff check src tests
       - name: Run pytest suite
         run: uv run pytest -q
+      - name: Run 24-probe red-team & groundedness release gate
+        run: uv run platform-mesh eval-gate --embedded --output reports/release_gate_scorecard.json

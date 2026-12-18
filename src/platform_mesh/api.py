@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from platform_mesh import __version__
 from platform_mesh.auth import TenantAuthenticator
 from platform_mesh.config import MeshConfig
+from platform_mesh.eval_suite import run_release_gate, run_release_gate_stream
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.orchestrator import (
     MeshOrchestrator,
@@ -64,6 +65,10 @@ class FlywheelRequest(BaseModel):
     epochs: int = Field(default=60, ge=10, le=300)
     beta_sweep: list[float] = Field(default_factory=lambda: [0.05, 0.1, 0.25])
     ledger_path: str | None = None
+
+
+class ReleaseGateRequest(BaseModel):
+    thresholds: dict[str, float | int] | None = None
 
 
 class ChaosUpstreamRequest(BaseModel):
@@ -1303,6 +1308,118 @@ def create_app(
                 "X-RateLimit-Remaining": str(remaining),
             },
         )
+
+    @app.post("/v1/mesh/eval/run")
+    async def run_eval_gate(
+        req: ReleaseGateRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        scorecard = await run_release_gate(
+            orchestrator,
+            auth_ctx,
+            thresholds=req.thresholds if req else None,
+        )
+        return JSONResponse(
+            status_code=200,
+            content=scorecard,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/eval/run/stream")
+    async def run_eval_gate_stream(
+        req: ReleaseGateRequest | None = None,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        thresholds = req.thresholds if req else None
+
+        async def _eval_gen() -> AsyncIterator[str]:
+            async for event_name, payload in run_release_gate_stream(
+                orchestrator,
+                auth_ctx,
+                thresholds=thresholds,
+            ):
+                yield _sse_frame(event_name, payload)
+
+        return StreamingResponse(
+            _eval_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/eval/history")
+    async def list_eval_history(
+        limit: int = Query(default=20, ge=1, le=100),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        runs = store.list_eval_runs(auth_ctx.tenant_id, limit=limit)
+        return {
+            "tenant_id": auth_ctx.tenant_id,
+            "count": len(runs),
+            "runs": runs,
+        }
+
+    @app.get("/v1/mesh/eval/{run_id}/scorecard")
+    async def get_eval_scorecard(
+        run_id: str,
+        download: int = Query(default=0),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        api_key: str | None = Query(default=None),
+    ) -> Response:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key or api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        scorecard = store.get_eval_run(auth_ctx.tenant_id, run_id)
+        if scorecard is None:
+            raise HTTPException(status_code=404, detail=f"Release gate run '{run_id}' not found.")
+        if download:
+            safe_id = Path(run_id).name
+            return Response(
+                content=json.dumps(scorecard, indent=2),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="release-gate-{safe_id}.json"'
+                },
+            )
+        return JSONResponse(status_code=200, content=scorecard)
 
     @app.get("/v1/mesh/metrics/summary")
     async def metrics_summary(

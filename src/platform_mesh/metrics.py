@@ -41,6 +41,9 @@ class MetricsRegistry:
         self._counters: dict[str, dict[tuple[tuple[str, str], ...], float]] = defaultdict(
             lambda: defaultdict(float)
         )
+        self._gauges: dict[str, dict[tuple[tuple[str, str], ...], float]] = defaultdict(
+            lambda: defaultdict(float)
+        )
         self._hist_buckets: dict[str, dict[tuple[tuple[str, str], ...], list[int]]] = defaultdict(
             dict
         )
@@ -81,12 +84,29 @@ class MetricsRegistry:
                 "counter",
                 "Total closed-loop alignment flywheel runs executed via Hop 5 (DataForge Align).",
             ),
+            "platform_mesh_release_gate_runs_total": (
+                "counter",
+                "Total 24-probe red-team and groundedness release gate runs executed.",
+            ),
+            "platform_mesh_release_gate_last_pass": (
+                "gauge",
+                "Latest release gate verdict per tenant (1 = PASS_RELEASE, 0 = BLOCK_RELEASE).",
+            ),
+            "platform_mesh_release_gate_score_ratio": (
+                "gauge",
+                "Latest per-family pass ratio (0.0 to 1.0) from the 24-probe release gate.",
+            ),
         }
 
     def inc_counter(self, name: str, labels: dict[str, str], amount: float = 1.0) -> None:
         key = tuple(sorted(labels.items()))
         with self._lock:
             self._counters[name][key] += amount
+
+    def set_gauge(self, name: str, labels: dict[str, str], value: float) -> None:
+        key = tuple(sorted(labels.items()))
+        with self._lock:
+            self._gauges[name][key] = float(value)
 
     def observe_latency(self, hop: str, tenant_id: str, latency_seconds: float) -> None:
         name = "platform_mesh_hop_latency_seconds"
@@ -157,6 +177,29 @@ class MetricsRegistry:
             {"tenant_id": tenant_id, "status": status},
         )
 
+    def record_release_gate_run(
+        self,
+        *,
+        tenant_id: str,
+        verdict: str,
+        family_scores: dict[str, float],
+    ) -> None:
+        self.inc_counter(
+            "platform_mesh_release_gate_runs_total",
+            {"tenant_id": tenant_id, "verdict": verdict},
+        )
+        self.set_gauge(
+            "platform_mesh_release_gate_last_pass",
+            {"tenant_id": tenant_id},
+            1.0 if verdict == "PASS_RELEASE" else 0.0,
+        )
+        for family, ratio in family_scores.items():
+            self.set_gauge(
+                "platform_mesh_release_gate_score_ratio",
+                {"tenant_id": tenant_id, "family": family},
+                float(ratio),
+            )
+
     def snapshot_summary(self) -> dict[str, Any]:
         """Compact JSON summary for the Signal-Desk console UI."""
         with self._lock:
@@ -191,6 +234,7 @@ class MetricsRegistry:
                 "abstentions_total": int(_sum_counter("platform_mesh_abstentions_total")),
                 "audit_events_total": int(_sum_counter("platform_mesh_audit_events_total")),
                 "flywheel_runs_total": int(_sum_counter("platform_mesh_flywheel_runs_total")),
+                "release_gate_runs_total": int(_sum_counter("platform_mesh_release_gate_runs_total")),
                 "hops": hop_stats,
             }
 
@@ -203,6 +247,11 @@ class MetricsRegistry:
                 lines.append(f"# TYPE {name} {mtype}")
                 if mtype == "counter":
                     series = self._counters.get(name, {})
+                    for key, value in sorted(series.items()):
+                        lbl = _format_labels(dict(key))
+                        lines.append(f"{name}{lbl} {value:g}")
+                elif mtype == "gauge":
+                    series = self._gauges.get(name, {})
                     for key, value in sorted(series.items()):
                         lbl = _format_labels(dict(key))
                         lines.append(f"{name}{lbl} {value:g}")

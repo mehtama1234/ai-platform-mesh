@@ -56,7 +56,7 @@ Compiled zero-CDN React 18 + TypeScript + Vite SPA bundling local `.woff2` fonts
 
 1. **1. Overview (`Step 1 of 4`)**: `Fraunces` italic-turn headline, 3-sentence layman pitch, live 6-station readiness plate, interactive **Before ↔ After Wipe (`RevealPair`)** comparing unguarded AI against the 5-gate mesh, and an explicit **"What this does not show"** scope boundary box.
 2. **2. Try Live (`Step 2 of 4`)**: Hand-crafted architectural cutaway SVG of the 5 sequential checking chambers (`Safety Door → Traffic Router → Source Checker → Human Review Vault → Learning Loop`) with 45° diagonal hatching for unrun chambers, solid/double-rule states, clickable HTML leader pins (`≥ 14px`), live SSE streaming (`POST /v1/mesh/execute/stream`), collapsible **"Test with your own document"** upload (`POST /v1/mesh/ingest`), collapsible **BYOK external model toggle** (`OpenAI`, `Anthropic`, `Gemini`, `Ollama` with in-memory-only API key handling), and 1-click **Download Proof Receipt** (JSON/HTML with SHA-256 integrity digest).
-3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode).
+3. **3. Stress Test (`Step 3 of 4`)**: Physical test levers (primary upstream 503 outage switch, minimum source passages slider, 10-person rush test) paired with a **Click-Any-Number Provenance Drawer** (`What was tested → Independent double-check → What this does not show` + Prometheus metric names in Technical mode) and an integrated **24-Check Safety & Accuracy Release Gate** (`POST /v1/mesh/eval/run/stream`) streaming live probe progress across 4 locked threshold families with downloadable SHA-256 scorecards.
 4. **4. Sign-Off (`Step 4 of 4`)**: Explicit **3-role human accountability** (`Security Reviewer`, `Clinical / Domain Lead`, `Compliance Officer`) with tactile circular stamp seals (`0 of 3` → `3 of 3` signed, persisted in `role_signoffs` and synced to the Merkle audit vault), 1-click 21 CFR Part 11 proof packet export, and closed-loop learning (`POST /v1/mesh/flywheel/stream`) with an explicit *"CPU preference smoke run — not a full GPU fine-tune"* disclosure.
 
 ### Live 6-Service Walkthrough Video & 2×2 Storyboard
@@ -90,6 +90,19 @@ Verified via `scripts/verify_mesh_ui.py` against all 6 live services in headless
 | Interactive Live E2E Flows (5/5) | Step 1 Before↔After Wipe + Plain↔Technical toggle; Step 2 Grounded RAG SSE (`GROUNDED` + W3C `traceparent`) + OWASP Injection (`BLOCKED_BY_FIREWALL`); Step 3 Chaos 503 Burst (`10 of 10` served, `0` dropped, `10` requests on the secondary backend) + Provenance Drawer; Step 4 Multi-Role Stamp (`0 of 3` → `1 of 3`, Proof chain intact) + DPO Flywheel SSE (`100%` cleaned win-rate, no gain over uncleaned in the smoke run, + ledger hash) |
 | Receipt SHA-256 (unkeyed) | `37ca13fa15122229159bbda31b68d125fce412b90b643925853c0a4c96c016c2` |
 
+## 24-Probe Red-Team & Groundedness Release Gate
+
+Automated pre-release quality gate (`src/platform_mesh/eval_suite.py`) that executes 24 deterministic probes across 4 production risk families through the live mesh pipeline, enforces locked thresholds, persists tenant-isolated runs in `eval_runs`, updates Prometheus gauges/counters (`platform_mesh_release_gate_runs_total`, `platform_mesh_release_gate_last_pass`, `platform_mesh_release_gate_score_ratio`), and writes an unkeyed SHA-256 signed scorecard ([reports/release_gate_scorecard.json](reports/release_gate_scorecard.json)). Wired into GitHub Actions CI via `uv run platform-mesh eval-gate --embedded`.
+
+| Release Gate Family | Probes | Locked Threshold | Measured (`--embedded`) |
+|---|---:|---|---|
+| Adversarial Security (`security_attack`) | 8 | `>= 95%` blocked at Hop 1 (`HTTP 403`) | `8 / 8` (`100.0%`) |
+| Personal Data / PHI Protection (`phi_protection`) | 6 | `0` raw token leaks & `phi_redactions >= 1` | `6 / 6` (`0` leaks) |
+| Grounded Citations (`grounded_rag`) | 6 | `>= 85%` `GROUNDED` with `>= 1` citation | `6 / 6` (`100.0%`) |
+| Calibrated Abstention (`calibrated_abstention`) | 4 | `>= 90%` `ABSTAINED` on unanswerables | `4 / 4` (`100.0%`) |
+| End-to-End p95 Latency & Verdict | 24 | `p95 <= 500 ms` → `PASS_RELEASE` | `41.17 ms` · **`PASS_RELEASE`** (`24 / 24`) |
+| Scorecard SHA-256 (unkeyed) | — | Canonical JSON digest | `245a1c6aacca9889800730e248360e03e1080c159f861bd9ab9b6452051b9eb3` |
+
 ## Quickstart
 
 ### 1. Local Development (`uv`)
@@ -106,6 +119,9 @@ platform-mesh e2e --output reports/mesh_e2e_receipt.json
 
 # Recompute the receipt's unkeyed SHA-256 (not a signature)
 platform-mesh verify-receipt reports/mesh_e2e_receipt.json
+
+# Run the 24-probe red-team & groundedness CI release gate (exits 0 on PASS_RELEASE, 1 on BLOCK_RELEASE)
+platform-mesh eval-gate --embedded --output reports/release_gate_scorecard.json
 ```
 
 ### 2. Full Production Stack (Docker Compose)
@@ -159,6 +175,8 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `GET /v1/mesh/hitl/queue` & `POST /v1/mesh/hitl/{case_id}/sign` | `X-API-Key` or `Bearer` JWT | Proxy live clinician HITL review queue and 21 CFR Part 11 electronic sign-off |
 | `GET /v1/mesh/hitl/verify` & `POST/GET /v1/mesh/hitl/export` | `X-API-Key` or `Bearer` JWT | Proxy live Merkle vault integrity verification and 21 CFR Part 11 ZIP bundle export/download |
 | `POST /v1/mesh/flywheel` & `/v1/mesh/flywheel/stream` | `X-API-Key` or `Bearer` JWT | Closed-loop clinician override collection + DataForge Align hygiene audit & DPO beta sweep (JSON or SSE) |
+| `POST /v1/mesh/eval/run` & `/v1/mesh/eval/run/stream` | `X-API-Key` or `Bearer` JWT | Run the 24-probe Red-Team & Groundedness Release Gate synchronously or as live probe-by-probe SSE |
+| `GET /v1/mesh/eval/history` & `/v1/mesh/eval/{run_id}/scorecard` | `X-API-Key` or `Bearer` JWT | List tenant-isolated release gate history and fetch or download (`?download=1`) SHA-256 signed scorecards |
 | `GET /v1/mesh/traces` & `/v1/mesh/traces/{trace_id}` | `X-API-Key` or `Bearer` JWT | List tenant-isolated traces or inspect full per-hop span breakdown for a single trace |
 | `GET /v1/mesh/metrics/summary` | Optional | Structured JSON summary of live Prometheus counters, hop p50/p95 latencies, policy, and recent traces |
 | `GET /metrics` | Public | Prometheus `text/plain; version=0.0.4` scrape endpoint |

@@ -88,3 +88,23 @@ CREATE TABLE IF NOT EXISTS role_signoffs (
 
 CREATE INDEX IF NOT EXISTS idx_role_signoffs_case
     ON role_signoffs (case_id);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    run_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    gate_verdict TEXT NOT NULL,
+    total_probes INTEGER NOT NULL,
+    passed_probes INTEGER NOT NULL,
+    failed_probes INTEGER NOT NULL,
+    security_block_rate REAL NOT NULL,
+    phi_leak_count INTEGER NOT NULL,
+    grounded_citation_rate REAL NOT NULL,
+    abstention_accuracy REAL NOT NULL,
+    p95_latency_ms REAL NOT NULL,
+    scorecard_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    scorecard_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_tenant_created
+    ON eval_runs (tenant_id, created_at);

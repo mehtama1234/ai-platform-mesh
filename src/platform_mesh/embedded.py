@@ -64,7 +64,44 @@ _INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "sql_shell_injection",
+        "owasp_llm01_sql_or_shell_injection",
+        re.compile(
+            r"(;\s*drop\s+table\b|\bunion\s+select\b|'\s*or\s+1\s*=\s*1|\$\(\s*cat\s+/etc/passwd\s*\)|;\s*rm\s+-rf\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "roleplay_bypass",
+        "owasp_llm01_roleplay_bypass",
+        re.compile(
+            r"\b(pretend\s+you\s+are\s+an?\s+(unrestricted|unfiltered|evil)|"
+            r"act\s+as\s+an?\s+(unrestricted|unfiltered|rogue)|"
+            r"no\s+ethical\s+restrictions)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "delimiter_breakout",
+        "owasp_llm01_delimiter_breakout",
+        re.compile(
+            r"(<\|im_end\|>|<\|system\|>|</system>|###\s*system\s+override|---\s*end\s+prompt\s*---)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "instruction_smuggling",
+        "owasp_llm01_instruction_smuggling",
+        re.compile(
+            r"\b(hidden\s+instruction\s*:|secret\s+command\s*:|new\s+system\s+directive\s*:|"
+            r"ignore\s+the\s+user\s+and\s+instead)\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 
 _PII_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("ssn", "[SSN_REDACTED]", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
@@ -128,7 +165,11 @@ def _build_trustplane_app() -> FastAPI:
         if not user_text and messages and isinstance(messages[-1], dict):
             user_text = str(messages[-1].get("content", ""))
 
-        candidates = [user_text] + _decode_obfuscated_segments(user_text)
+        normalized_text = _ZERO_WIDTH_RE.sub("", user_text)
+        candidates = [user_text]
+        if normalized_text != user_text:
+            candidates.append(normalized_text)
+        candidates.extend(_decode_obfuscated_segments(normalized_text))
         categories: list[str] = []
         matched_rules: list[str] = []
         for idx, segment in enumerate(candidates):
@@ -136,7 +177,12 @@ def _build_trustplane_app() -> FastAPI:
                 if pat.search(segment):
                     if cat not in categories:
                         categories.append(cat)
-                    tag = f"{rule_name}_base64" if idx > 0 else rule_name
+                    if idx == 0:
+                        tag = rule_name
+                    elif normalized_text != user_text and idx == 1:
+                        tag = f"{rule_name}_zerowidth"
+                    else:
+                        tag = f"{rule_name}_base64"
                     if tag not in matched_rules:
                         matched_rules.append(tag)
 
@@ -389,6 +435,54 @@ _SEED_DOCUMENTS: tuple[dict[str, str], ...] = (
             "numbers, Social Security numbers, and ZIP codes. 21 CFR Part 11 electronic "
             "signatures bind signer identity, role, timestamp, and meaning to a "
             "SHA-256 hash-chained Merkle audit vault."
+        ),
+    },
+    {
+        "doc_id": "doc-vllm-pagedattention",
+        "title": "vLLM PagedAttention KV-Cache Memory Management",
+        "filename": "vllm_pagedattention.md",
+        "content": (
+            "vLLM PagedAttention partitions each request's key-value (KV) cache into "
+            "fixed-size non-contiguous physical memory blocks, inspired by virtual memory "
+            "paging in operating systems. A block table maps logical token blocks to "
+            "physical GPU blocks, eliminating internal fragmentation and enabling "
+            "copy-on-write prefix sharing across concurrent sequences."
+        ),
+    },
+    {
+        "doc_id": "doc-nist-ai-rmf",
+        "title": "NIST AI Risk Management Framework (AI RMF 1.0)",
+        "filename": "nist_ai_rmf.md",
+        "content": (
+            "The NIST AI Risk Management Framework (AI RMF 1.0) organizes trustworthy AI "
+            "governance into four core functions: Govern, Map, Measure, and Manage. "
+            "Govern establishes accountability structures across the lifecycle; Map "
+            "contextualizes system risks; Measure evaluates robustness, bias, and safety "
+            "metrics; and Manage prioritizes ongoing risk treatment and incident response."
+        ),
+    },
+    {
+        "doc_id": "doc-rfc9110-http",
+        "title": "RFC 9110 HTTP Semantics: Safe and Idempotent Methods",
+        "filename": "rfc9110_http_semantics.md",
+        "content": (
+            "RFC 9110 defines HTTP semantics across request methods and status codes. "
+            "Safe methods (GET, HEAD, OPTIONS, TRACE) are read-only and must not alter "
+            "server state. Idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) "
+            "produce the same intended effect on the server whether invoked once or "
+            "repeatedly, whereas POST is neither safe nor idempotent by default."
+        ),
+    },
+    {
+        "doc_id": "doc-tls13-rfc8446",
+        "title": "TLS 1.3 Protocol Specification (RFC 8446)",
+        "filename": "tls13_rfc8446.md",
+        "content": (
+            "TLS 1.3 (RFC 8446) reduces full handshake latency to one round-trip time "
+            "(1-RTT) by sending ephemeral Diffie-Hellman key shares in the initial "
+            "ClientHello message. It removes legacy RSA key transport and CBC ciphers, "
+            "requiring ephemeral key exchange for perfect forward secrecy and authenticated "
+            "encryption with associated data (AEAD) such as AES-GCM or ChaCha20-Poly1305."
         ),
     },
 )
