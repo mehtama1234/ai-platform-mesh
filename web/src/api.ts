@@ -306,6 +306,48 @@ export interface ReleaseGateScorecard {
   scorecard_sha256: string;
 }
 
+export interface UsageLedgerEntry {
+  id: string;
+  timestamp: string;
+  trace_id: string;
+  tenant_id: string;
+  model_source: string;
+  outcome: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_usd: number;
+  created_at: string;
+}
+
+export interface FinopsSummary {
+  tenant_id: string;
+  total_requests: number;
+  verified_answers: number;
+  total_tokens: number;
+  total_spend_usd: number;
+  cost_per_verified_answer_usd: number;
+  budget_usd: number;
+  max_tokens_per_day: number;
+  budget_remaining_usd: number;
+  budget_utilization_pct: number;
+  hard_enforce: boolean;
+  at_or_over_cap: boolean;
+  updated_at: string | null;
+  by_model_source: Record<
+    string,
+    {
+      requests: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      total_tokens: number;
+      estimated_usd: number;
+    }
+  >;
+  recent_entries: UsageLedgerEntry[];
+  pricing_disclaimer?: string;
+}
+
 export async function apiJson<T>(
   path: string,
   apiKey: string,

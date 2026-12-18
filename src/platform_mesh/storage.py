@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -11,6 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from platform_mesh.config import TenantPolicy
+from platform_mesh.finops import DEFAULT_MAX_TOKENS_PER_DAY, DEFAULT_MONTHLY_BUDGET_USD
+
+VERIFIED_ANSWER_OUTCOMES: frozenset[str] = frozenset(
+    {"GROUNDED", "COMPLETED", "CLINICAL_QUEUED", "CLINICAL_ESCALATED"}
+)
 
 REVIEW_ROLES: tuple[dict[str, str], ...] = (
     {
@@ -705,6 +711,219 @@ class MeshStore:
                 item["report"] = rep
                 results.append(item)
             return results
+
+    def get_tenant_budget(self, tenant_id: str) -> dict[str, Any]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT tenant_id, monthly_budget_usd, max_tokens_per_day, hard_enforce, updated_at "
+            f"FROM tenant_budgets WHERE tenant_id = {ph} LIMIT 1"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id,))
+            row = cur.fetchone()
+            if row is None:
+                return {
+                    "tenant_id": tenant_id,
+                    "monthly_budget_usd": float(DEFAULT_MONTHLY_BUDGET_USD),
+                    "max_tokens_per_day": int(DEFAULT_MAX_TOKENS_PER_DAY),
+                    "hard_enforce": False,
+                    "updated_at": None,
+                }
+            item = dict(row) if not self._is_postgres else self._row_to_dict(cur, row)
+            item["monthly_budget_usd"] = round(float(item["monthly_budget_usd"]), 6)
+            item["max_tokens_per_day"] = int(item["max_tokens_per_day"])
+            item["hard_enforce"] = bool(item["hard_enforce"])
+            return item
+
+    def set_tenant_budget(
+        self,
+        *,
+        tenant_id: str,
+        monthly_budget_usd: float,
+        max_tokens_per_day: int = 0,
+        hard_enforce: bool = False,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        budget_val = round(max(0.0, float(monthly_budget_usd)), 6)
+        max_tok_val = max(0, int(max_tokens_per_day))
+        enforce_int = 1 if hard_enforce else 0
+        sql = (
+            f"INSERT INTO tenant_budgets ("
+            f"tenant_id, monthly_budget_usd, max_tokens_per_day, hard_enforce, updated_at"
+            f") VALUES ({', '.join([ph] * 5)}) "
+            f"ON CONFLICT (tenant_id) DO UPDATE SET "
+            f"monthly_budget_usd = excluded.monthly_budget_usd, "
+            f"max_tokens_per_day = excluded.max_tokens_per_day, "
+            f"hard_enforce = excluded.hard_enforce, "
+            f"updated_at = excluded.updated_at"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, budget_val, max_tok_val, enforce_int, now))
+            if not self._is_postgres:
+                self._conn.commit()
+        return {
+            "tenant_id": tenant_id,
+            "monthly_budget_usd": budget_val,
+            "max_tokens_per_day": max_tok_val,
+            "hard_enforce": bool(hard_enforce),
+            "updated_at": now,
+        }
+
+    def record_usage_entry(
+        self,
+        *,
+        trace_id: str,
+        tenant_id: str,
+        model_source: str,
+        outcome: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        estimated_usd: float,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        entry_id = f"usg_{secrets.token_hex(8)}"
+        now = created_at or datetime.now(UTC).isoformat()
+        ph = self._placeholder()
+        p_tok = max(0, int(prompt_tokens))
+        c_tok = max(0, int(completion_tokens))
+        t_tok = max(0, int(total_tokens))
+        usd = round(max(0.0, float(estimated_usd)), 8)
+        sql = (
+            f"INSERT INTO usage_ledger ("
+            f"id, trace_id, tenant_id, model_source, outcome, "
+            f"prompt_tokens, completion_tokens, total_tokens, estimated_usd, created_at"
+            f") VALUES ({', '.join([ph] * 10)})"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                sql,
+                (
+                    entry_id,
+                    trace_id,
+                    tenant_id,
+                    model_source,
+                    outcome,
+                    p_tok,
+                    c_tok,
+                    t_tok,
+                    usd,
+                    now,
+                ),
+            )
+            if not self._is_postgres:
+                self._conn.commit()
+        return {
+            "id": entry_id,
+            "trace_id": trace_id,
+            "tenant_id": tenant_id,
+            "model_source": model_source,
+            "outcome": outcome,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": t_tok,
+            "estimated_usd": usd,
+            "created_at": now,
+        }
+
+    def list_usage_entries(self, tenant_id: str, limit: int = 1000) -> list[dict[str, Any]]:
+        ph = self._placeholder()
+        sql = (
+            f"SELECT id, trace_id, tenant_id, model_source, outcome, "
+            f"prompt_tokens, completion_tokens, total_tokens, estimated_usd, created_at "
+            f"FROM usage_ledger WHERE tenant_id = {ph} ORDER BY created_at DESC LIMIT {ph}"
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(sql, (tenant_id, limit))
+            rows = cur.fetchall()
+            results: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r) if not self._is_postgres else self._row_to_dict(cur, r)
+                item["timestamp"] = item["created_at"]
+                item["prompt_tokens"] = int(item["prompt_tokens"])
+                item["completion_tokens"] = int(item["completion_tokens"])
+                item["total_tokens"] = int(item["total_tokens"])
+                item["estimated_usd"] = round(float(item["estimated_usd"]), 8)
+                results.append(item)
+            return results
+
+    def get_finops_summary(self, tenant_id: str, recent_limit: int = 20) -> dict[str, Any]:
+        budget = self.get_tenant_budget(tenant_id)
+        entries = self.list_usage_entries(tenant_id, limit=5000)
+
+        total_requests = len(entries)
+        verified_answers = 0
+        total_tokens = 0
+        total_spend_usd = 0.0
+        by_model: dict[str, dict[str, Any]] = {}
+
+        for row in entries:
+            if row["outcome"] in VERIFIED_ANSWER_OUTCOMES:
+                verified_answers += 1
+            total_tokens += row["total_tokens"]
+            total_spend_usd += row["estimated_usd"]
+            ms = row["model_source"]
+            bucket = by_model.setdefault(
+                ms,
+                {
+                    "requests": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "estimated_usd": 0.0,
+                },
+            )
+            bucket["requests"] += 1
+            bucket["prompt_tokens"] += row["prompt_tokens"]
+            bucket["completion_tokens"] += row["completion_tokens"]
+            bucket["total_tokens"] += row["total_tokens"]
+            bucket["estimated_usd"] = round(bucket["estimated_usd"] + row["estimated_usd"], 8)
+
+        total_spend_usd = round(total_spend_usd, 8)
+        cost_per_verified = (
+            round(total_spend_usd / verified_answers, 8) if verified_answers > 0 else 0.0
+        )
+        budget_usd = float(budget["monthly_budget_usd"])
+        max_tokens_per_day = int(budget["max_tokens_per_day"])
+        budget_remaining_usd = round(max(0.0, budget_usd - total_spend_usd), 8)
+
+        spend_util_pct = (
+            (total_spend_usd / budget_usd) * 100.0
+            if budget_usd > 0
+            else (100.0 if total_spend_usd > 0 else 0.0)
+        )
+        token_util_pct = (
+            (total_tokens / max_tokens_per_day) * 100.0 if max_tokens_per_day > 0 else 0.0
+        )
+        utilization_pct = round(max(spend_util_pct, token_util_pct), 2)
+        at_or_over_cap = (
+            (budget_usd > 0 and total_spend_usd >= budget_usd)
+            or (max_tokens_per_day > 0 and total_tokens >= max_tokens_per_day)
+            or (budget_usd == 0.0 and bool(budget["hard_enforce"]))
+        )
+
+        return {
+            "tenant_id": tenant_id,
+            "total_requests": total_requests,
+            "verified_answers": verified_answers,
+            "total_tokens": total_tokens,
+            "total_spend_usd": total_spend_usd,
+            "cost_per_verified_answer_usd": cost_per_verified,
+            "budget_usd": budget_usd,
+            "max_tokens_per_day": max_tokens_per_day,
+            "budget_remaining_usd": budget_remaining_usd,
+            "budget_utilization_pct": utilization_pct,
+            "hard_enforce": bool(budget["hard_enforce"]),
+            "at_or_over_cap": at_or_over_cap,
+            "updated_at": budget["updated_at"],
+            "by_model_source": by_model,
+            "recent_entries": entries[:recent_limit],
+        }
 
     @staticmethod
     def _row_to_dict(cur: Any, row: tuple[Any, ...]) -> dict[str, Any]:

@@ -191,6 +191,9 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `POST /v1/mesh/flywheel` & `/v1/mesh/flywheel/stream` | `X-API-Key` or `Bearer` JWT | Closed-loop clinician override collection + DataForge Align hygiene audit & DPO beta sweep (JSON or SSE) |
 | `POST /v1/mesh/eval/run` & `/v1/mesh/eval/run/stream` | `X-API-Key` or `Bearer` JWT | Run the 24-probe Red-Team & Groundedness Release Gate synchronously or as live probe-by-probe SSE |
 | `GET /v1/mesh/eval/history` & `/v1/mesh/eval/{run_id}/scorecard` | `X-API-Key` or `Bearer` JWT | List tenant-isolated release gate history and fetch or download (`?download=1`) SHA-256 signed scorecards |
+| `GET /v1/mesh/finops/summary` | `X-API-Key` or `Bearer` JWT | Tenant-isolated live spend, token usage, unit economics (`cost_per_verified_answer_usd`), and budget utilization |
+| `POST /v1/mesh/finops/budget` | `X-API-Key` or `Bearer` JWT | Configure per-tenant `monthly_budget_usd`, `max_tokens_per_day`, and `hard_enforce` (returns HTTP `429` / `TENANT_BUDGET_EXCEEDED` when cap is reached) |
+| `GET /v1/mesh/finops/export` | `X-API-Key` or `Bearer` JWT | Export tenant-isolated usage ledger as RFC 4180 CSV or JSON (`?format=csv\|json`, `?download=1`) |
 | `GET /v1/mesh/traces` & `/v1/mesh/traces/{trace_id}` | `X-API-Key` or `Bearer` JWT | List tenant-isolated traces or inspect full per-hop span breakdown for a single trace |
 | `GET /v1/mesh/metrics/summary` | Optional | Structured JSON summary of live Prometheus counters, hop p50/p95 latencies, policy, and recent traces |
 | `GET /metrics` | Public | Prometheus `text/plain; version=0.0.4` scrape endpoint |
@@ -209,7 +212,9 @@ Configured in [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml) and v
 
 ## Testing & Linting
 
+Full suite: `102` passing tests across auth, multi-tenant storage, chaos failover, 24-probe release gate, policy replay diff, and per-tenant FinOps budget guardrails (`platform_mesh_tokens_total`, `platform_mesh_spend_usd_total`, `platform_mesh_budget_blocks_total`).
+
 ```bash
 pytest -q
-ruff check src tests
+ruff check src tests scripts
 ```

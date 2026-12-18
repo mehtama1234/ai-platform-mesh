@@ -108,6 +108,18 @@ class MetricsRegistry:
                 "counter",
                 "Total individual trace outcomes that flipped during policy replay diffs.",
             ),
+            "platform_mesh_tokens_total": (
+                "counter",
+                "Total prompt and completion tokens metered across AI Platform Mesh runs.",
+            ),
+            "platform_mesh_spend_usd_total": (
+                "counter",
+                "Total estimated USD spend metered across AI Platform Mesh runs.",
+            ),
+            "platform_mesh_budget_blocks_total": (
+                "counter",
+                "Total requests blocked by hard-enforced per-tenant spend or token budget caps.",
+            ),
         }
 
     def inc_counter(self, name: str, labels: dict[str, str], amount: float = 1.0) -> None:
@@ -236,6 +248,40 @@ class MetricsRegistry:
                 amount=float(flipped_count),
             )
 
+    def record_usage(
+        self,
+        *,
+        tenant_id: str,
+        model_source: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        estimated_usd: float,
+    ) -> None:
+        if prompt_tokens > 0:
+            self.inc_counter(
+                "platform_mesh_tokens_total",
+                {"tenant_id": tenant_id, "model_source": model_source, "token_type": "prompt"},
+                amount=float(prompt_tokens),
+            )
+        if completion_tokens > 0:
+            self.inc_counter(
+                "platform_mesh_tokens_total",
+                {"tenant_id": tenant_id, "model_source": model_source, "token_type": "completion"},
+                amount=float(completion_tokens),
+            )
+        if estimated_usd >= 0:
+            self.inc_counter(
+                "platform_mesh_spend_usd_total",
+                {"tenant_id": tenant_id, "model_source": model_source},
+                amount=float(estimated_usd),
+            )
+
+    def record_budget_block(self, *, tenant_id: str, reason: str = "spend_cap") -> None:
+        self.inc_counter(
+            "platform_mesh_budget_blocks_total",
+            {"tenant_id": tenant_id, "reason": reason},
+        )
+
     def snapshot_summary(self) -> dict[str, Any]:
         """Compact JSON summary for the Signal-Desk console UI."""
         with self._lock:
@@ -274,6 +320,9 @@ class MetricsRegistry:
                 "policy_revisions_total": int(_sum_counter("platform_mesh_policy_revisions_total")),
                 "replay_diffs_total": int(_sum_counter("platform_mesh_replay_diffs_total")),
                 "replay_flips_total": int(_sum_counter("platform_mesh_replay_flips_total")),
+                "tokens_total": int(_sum_counter("platform_mesh_tokens_total")),
+                "spend_usd_total": round(_sum_counter("platform_mesh_spend_usd_total"), 8),
+                "budget_blocks_total": int(_sum_counter("platform_mesh_budget_blocks_total")),
                 "hops": hop_stats,
             }
 

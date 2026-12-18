@@ -137,3 +137,27 @@ CREATE TABLE IF NOT EXISTS replay_runs (
 
 CREATE INDEX IF NOT EXISTS idx_replay_runs_tenant_created
     ON replay_runs (tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS tenant_budgets (
+    tenant_id TEXT PRIMARY KEY,
+    monthly_budget_usd REAL NOT NULL DEFAULT 25.0,
+    max_tokens_per_day INTEGER NOT NULL DEFAULT 0,
+    hard_enforce INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    model_source TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    estimated_usd REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_tenant_created
+    ON usage_ledger (tenant_id, created_at);

@@ -4,6 +4,7 @@ import {
   ChaosBurstSummary,
   ChaosState,
   consumeSsePost,
+  FinopsSummary,
   MetricsSnapshot,
   ReleaseGateProbeResult,
   ReleaseGateScorecard,
@@ -49,14 +50,26 @@ export const StressTestStep: React.FC<StressTestStepProps> = ({
   const [scorecard, setScorecard] = useState<ReleaseGateScorecard | null>(null);
   const [showProbes, setShowProbes] = useState(false);
 
+  // Per-Tenant FinOps & Budget Guardrails state
+  const [finops, setFinops] = useState<FinopsSummary | null>(null);
+  const [budgetCapInput, setBudgetCapInput] = useState<string>('25.00');
+  const [hardEnforceInput, setHardEnforceInput] = useState<boolean>(false);
+  const [finopsBusy, setFinopsBusy] = useState<boolean>(false);
+  const [finopsStatus, setFinopsStatus] = useState<string | null>(null);
+  const [finopsError, setFinopsError] = useState<string | null>(null);
+
   const loadState = async () => {
     try {
-      const [c, p] = await Promise.all([
+      const [c, p, f] = await Promise.all([
         apiJson<ChaosState>('/v1/mesh/chaos/state', apiKey),
         apiJson<RuntimePolicy>('/v1/mesh/policy', apiKey),
+        apiJson<FinopsSummary>('/v1/mesh/finops/summary', apiKey),
       ]);
       setChaos(c);
       setPolicy(p);
+      setFinops(f);
+      setBudgetCapInput(f.budget_usd.toFixed(2));
+      setHardEnforceInput(Boolean(f.hard_enforce));
       if (c.last_burst) setBurst(c.last_burst);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -176,6 +189,65 @@ export const StressTestStep: React.FC<StressTestStepProps> = ({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  };
+
+  const saveBudgetCap = async () => {
+    setFinopsBusy(true);
+    setFinopsError(null);
+    setFinopsStatus(null);
+    const parsedCap = Number.parseFloat(budgetCapInput);
+    if (!Number.isFinite(parsedCap) || parsedCap < 0) {
+      setFinopsError('Enter a valid non-negative dollar amount for the monthly spend cap.');
+      setFinopsBusy(false);
+      return;
+    }
+    try {
+      const updated = await apiJson<FinopsSummary>('/v1/mesh/finops/budget', apiKey, {
+        method: 'POST',
+        body: JSON.stringify({
+          monthly_budget_usd: parsedCap,
+          max_tokens_per_day: finops?.max_tokens_per_day ?? 0,
+          hard_enforce: hardEnforceInput,
+        }),
+      });
+      setFinops(updated);
+      setBudgetCapInput(updated.budget_usd.toFixed(2));
+      setHardEnforceInput(Boolean(updated.hard_enforce));
+      setFinopsStatus(
+        techMode
+          ? `Saved budget cap ($${updated.budget_usd.toFixed(2)}, hard_enforce=${String(updated.hard_enforce)}).`
+          : `Saved monthly cap of $${updated.budget_usd.toFixed(2)}${updated.hard_enforce ? ' with automatic stop enabled.' : ' (advisory only).'}`
+      );
+      onRefreshOverview();
+    } catch (err) {
+      setFinopsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFinopsBusy(false);
+    }
+  };
+
+  const downloadUsageLedgerCsv = async () => {
+    setFinopsError(null);
+    try {
+      const resp = await fetch('/v1/mesh/finops/export?format=csv&download=1', {
+        headers: apiKey ? { 'X-API-Key': apiKey } : {},
+      });
+      if (!resp.ok) {
+        throw new Error(`Export failed (HTTP ${resp.status})`);
+      }
+      const csvText = await resp.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `usage-ledger-${finops?.tenant_id ?? 'tenant'}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setFinopsError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const evalFamilySpecs: Array<{
@@ -688,6 +760,167 @@ export const StressTestStep: React.FC<StressTestStepProps> = ({
             </ul>
           </div>
         )}
+      </div>
+
+      {/* Double-hairline editorial divider */}
+      <div className="double-rule double-rule--full" />
+
+      {/* Cost & Usage Guardrails (Per-Tenant FinOps) */}
+      <div className="plate finops-section" data-testid="finops-guardrails-section">
+        <div className="eval-gate-header">
+          <div>
+            <p className="hero-kicker" style={{ marginBottom: 4 }}>
+              {techMode
+                ? 'PER-TENANT FINOPS · TOKEN METERING · BUDGET CAP GUARDRAILS'
+                : 'SPEND & USAGE GUARDRAILS'}
+            </p>
+            <h2 className="plate__title" data-testid="finops-heading">
+              {techMode
+                ? 'Cost & Usage Guardrails (Per-Tenant Ledger)'
+                : 'Cost & Usage Guardrails'}
+            </h2>
+            <p className="plate__sub">
+              {techMode
+                ? 'GET /v1/mesh/finops/summary · POST /v1/mesh/finops/budget · GET /v1/mesh/finops/export?format=csv'
+                : 'Tracks every metered run for this workspace and can stop new requests automatically when your monthly cap is reached.'}
+            </p>
+          </div>
+          <span
+            className={`status-chip ${finops?.at_or_over_cap ? 'state-conflict' : 'state-verified'}`}
+            data-testid="finops-cap-status"
+          >
+            {finops?.at_or_over_cap
+              ? techMode
+                ? 'AT_OR_OVER_CAP'
+                : 'Cap reached'
+              : finops?.hard_enforce
+              ? techMode
+                ? 'HARD_ENFORCE ON'
+                : 'Auto-stop active'
+              : techMode
+              ? 'ADVISORY CAP'
+              : 'Under cap'}
+          </span>
+        </div>
+
+        <div className="finops-card-grid">
+          <div className="finops-stat state-verified" data-testid="finops-total-spend">
+            <span className="metric-btn__label">
+              {techMode ? 'Total Estimated Spend (USD)' : 'Total Spend'}
+            </span>
+            <span className="metric-btn__value">
+              ${(finops?.total_spend_usd ?? 0).toFixed(4)}
+            </span>
+            <span className="metric-btn__hint">
+              {finops?.total_requests ?? 0} metered runs
+            </span>
+          </div>
+
+          <div className="finops-stat state-verified" data-testid="finops-total-tokens">
+            <span className="metric-btn__label">
+              {techMode ? 'Metered Tokens (Prompt + Completion)' : 'Total Tokens'}
+            </span>
+            <span className="metric-btn__value">
+              {(finops?.total_tokens ?? 0).toLocaleString()}
+            </span>
+            <span className="metric-btn__hint">
+              {finops?.verified_answers ?? 0} verified answers
+            </span>
+          </div>
+
+          <div className="finops-stat state-verified" data-testid="finops-cost-per-answer">
+            <span className="metric-btn__label">
+              {techMode ? 'Unit Cost / Verified Answer' : 'Cost per Verified Answer'}
+            </span>
+            <span className="metric-btn__value">
+              {(finops?.verified_answers ?? 0) > 0
+                ? `$${(finops?.cost_per_verified_answer_usd ?? 0).toFixed(4)}`
+                : '$0.0000'}
+            </span>
+            <span className="metric-btn__hint">
+              Spend divided by verified runs
+            </span>
+          </div>
+
+          <div
+            className={`finops-stat ${finops?.at_or_over_cap ? 'state-conflict' : 'state-verified'}`}
+            data-testid="finops-budget-utilization"
+          >
+            <span className="metric-btn__label">
+              {techMode ? 'Budget Cap Utilization (%)' : 'Budget Cap Utilization'}
+            </span>
+            <span className="metric-btn__value">
+              {(finops?.budget_utilization_pct ?? 0).toFixed(1)}%
+            </span>
+            <span className="metric-btn__hint">
+              Cap: ${(finops?.budget_usd ?? 25).toFixed(2)} · Rem: ${(finops?.budget_remaining_usd ?? 25).toFixed(2)}
+            </span>
+          </div>
+        </div>
+
+        <div className="finops-editor">
+          <div className="finops-field">
+            <label htmlFor="finops-budget-cap-input" className="finops-label">
+              Monthly spend cap ($)
+            </label>
+            <input
+              id="finops-budget-cap-input"
+              type="number"
+              min={0}
+              step="0.50"
+              value={budgetCapInput}
+              onChange={(e) => setBudgetCapInput(e.target.value)}
+              className="finops-input"
+              data-testid="finops-budget-cap-input"
+            />
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={hardEnforceInput}
+            className={`btn-ink finops-toggle ${hardEnforceInput ? 'is-selected' : ''}`}
+            data-testid="finops-hard-enforce-toggle"
+            onClick={() => setHardEnforceInput((prev) => !prev)}
+          >
+            Stop requests when cap is reached: {hardEnforceInput ? 'ON' : 'OFF'}
+          </button>
+
+          <button
+            type="button"
+            className="btn-ink is-selected"
+            data-testid="finops-save-budget-btn"
+            disabled={finopsBusy}
+            onClick={saveBudgetCap}
+          >
+            {finopsBusy ? 'Saving cap…' : 'Save budget cap'}
+          </button>
+
+          <button
+            type="button"
+            className="btn-ink"
+            data-testid="finops-export-csv-btn"
+            onClick={downloadUsageLedgerCsv}
+          >
+            Download Usage Ledger (CSV)
+          </button>
+        </div>
+
+        {finopsStatus && (
+          <p className="plate__sub" style={{ marginTop: 10, color: 'var(--ink)' }} data-testid="finops-save-status">
+            {finopsStatus}
+          </p>
+        )}
+
+        {finopsError && (
+          <div className="plate state-conflict" style={{ marginTop: 10 }}>
+            {finopsError}
+          </div>
+        )}
+
+        <p className="finops-honest-note" data-testid="finops-honest-note">
+          Local reference runs cost $0.00; external model costs are estimated from token counts and published reference rates, not provider billing invoices.
+        </p>
       </div>
 
       {/* Law 5 Click-Any-Number Provenance Side Drawer */}

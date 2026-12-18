@@ -1,6 +1,6 @@
 {
   "mode": "live_6service_playwright_e2e_playbook",
-  "timestamp_utc": "2026-12-18T01:12:59.749404+00:00",
+  "timestamp_utc": "2026-12-18T02:59:11.300509+00:00",
   "static_integrity": {
     "static_dir": "C:\\Users\\mehta\\.gemini\\antigravity\\scratch\\ai-platform-mesh\\static",
     "files_scanned": 4,
@@ -51,7 +51,7 @@
     "step1_wipe_slider_value": 65,
     "step1_plain_tech_toggle_verified": true,
     "step2_grounded_rag_outcome": "GROUNDED",
-    "step2_traceparent_verified": "00-2df92931a5d7364a6cf93ae92b0eb2d7-d851de7268141c90-01",
+    "step2_traceparent_verified": "00-9240631de5e856b6b9dcf0fd7d8c9693-7cf7c2d1adcf09c4-01",
     "step2_firewall_injection_blocked": true,
     "step3_chaos_burst_served": "10 of 10",
     "step3_chaos_burst_dropped": 0,
@@ -60,7 +60,7 @@
     "step4_multi_role_signoff_transition": "\u25cb 0 of 3 human roles signed -> \u25cb 1 of 3 human roles signed",
     "step4_merkle_vault_badge": "\u25cf Proof chain intact",
     "step4_flywheel_cleaned_winrate": "100%",
-    "step4_flywheel_ledger_entry": "af5626cf5e88c8c18f926d60cfb7c00c78e2f09c68d6b95b846b535926cc7fdf"
+    "step4_flywheel_ledger_entry": "bfcfa609932b8a7097c41ed9b8ee124ee79ad69376fdce05d6ff873e73015f2e"
   },
-  "receipt_sha256": "77a9e10ed1fa98b674e8c07a9b6442b7aff4d67792b4a21be61d83588b106896"
+  "receipt_sha256": "cd1bf8cc142f7b3bd7b022191118be275a134bd3d5927a2449b84b23408433b5"
 }

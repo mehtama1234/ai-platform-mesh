@@ -21,6 +21,7 @@ import httpx
 
 from platform_mesh.auth import AuthContext
 from platform_mesh.config import MeshConfig
+from platform_mesh.finops import BudgetExceededError, compute_usage_cost
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.storage import REVIEW_ROLES_BY_ID, MeshStore
 from platform_mesh.tracing import StructuredJsonLogger, TraceContext, parse_or_create_trace
@@ -516,6 +517,102 @@ class MeshOrchestrator:
             ],
         }
 
+    def check_tenant_budget(self, tenant_id: str) -> dict[str, Any]:
+        """Verify tenant is within hard-enforced spend/token budget caps; raise BudgetExceededError if exceeded."""
+        summary = self.store.get_finops_summary(tenant_id, recent_limit=0)
+        if not summary["hard_enforce"]:
+            return summary
+
+        budget_usd = float(summary["budget_usd"])
+        total_spend = float(summary["total_spend_usd"])
+        max_tokens = int(summary["max_tokens_per_day"])
+        total_tokens = int(summary["total_tokens"])
+
+        if budget_usd <= 0.0 or total_spend >= budget_usd:
+            self.metrics.record_budget_block(tenant_id=tenant_id, reason="spend_cap")
+            raise BudgetExceededError(
+                tenant_id=tenant_id,
+                message=(
+                    f"Request stopped: tenant '{tenant_id}' reached its monthly spend cap "
+                    f"(${total_spend:.4f} of ${budget_usd:.2f}). Raise the budget cap or turn off "
+                    "hard enforcement in Cost & Usage Guardrails to continue."
+                ),
+                code="TENANT_BUDGET_EXCEEDED",
+                budget_summary=summary,
+            )
+
+        if max_tokens > 0 and total_tokens >= max_tokens:
+            self.metrics.record_budget_block(tenant_id=tenant_id, reason="token_cap")
+            raise BudgetExceededError(
+                tenant_id=tenant_id,
+                message=(
+                    f"Request stopped: tenant '{tenant_id}' reached its daily token cap "
+                    f"({total_tokens} of {max_tokens} tokens). Raise the cap or turn off "
+                    "hard enforcement in Cost & Usage Guardrails to continue."
+                ),
+                code="TENANT_BUDGET_EXCEEDED",
+                budget_summary=summary,
+            )
+
+        return summary
+
+    @staticmethod
+    def _extract_response_text_for_metering(
+        *,
+        inf_body: Any,
+        rag_result: dict[str, Any] | None,
+        clinical_result: dict[str, Any] | None,
+    ) -> str:
+        parts: list[str] = []
+        if isinstance(rag_result, dict):
+            ans = rag_result.get("answer")
+            if isinstance(ans, str) and ans.strip():
+                parts.append(ans.strip())
+        if isinstance(clinical_result, dict):
+            triage = clinical_result.get("triage")
+            if isinstance(triage, dict):
+                disp = triage.get("recommended_disposition")
+                if isinstance(disp, str) and disp.strip():
+                    parts.append(disp.strip())
+        if not parts and isinstance(inf_body, dict):
+            choices = inf_body.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append(content.strip())
+        return "\n".join(parts)
+
+    def _record_usage_metering(
+        self,
+        *,
+        trace_id: str,
+        tenant_id: str,
+        model_source: str,
+        outcome: str,
+        prompt_text: str,
+        response_text: str,
+    ) -> dict[str, Any]:
+        usage = compute_usage_cost(prompt_text, response_text, model_source)
+        self.store.record_usage_entry(
+            trace_id=trace_id,
+            tenant_id=tenant_id,
+            model_source=model_source,
+            outcome=outcome,
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            total_tokens=usage["total_tokens"],
+            estimated_usd=usage["estimated_usd"],
+        )
+        self.metrics.record_usage(
+            tenant_id=tenant_id,
+            model_source=model_source,
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            estimated_usd=usage["estimated_usd"],
+        )
+        return usage
+
     async def execute_pipeline_stream(
         self,
         *,
@@ -535,6 +632,8 @@ class MeshOrchestrator:
         record_to_store: bool = True,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Run the live multi-hop HTTP pipeline and yield real-time SSE events per hop."""
+        if record_to_store:
+            self.check_tenant_budget(auth.tenant_id)
         t_total = time.perf_counter()
         spans: list[dict[str, Any]] = []
         hops_executed: list[str] = []
@@ -710,6 +809,15 @@ class MeshOrchestrator:
                 "spans": spans,
             }
             if record_to_store:
+                usage = self._record_usage_metering(
+                    trace_id=trace.trace_id,
+                    tenant_id=auth.tenant_id,
+                    model_source=model_source,
+                    outcome="BLOCKED_BY_FIREWALL",
+                    prompt_text=prompt,
+                    response_text="",
+                )
+                result["usage"] = usage
                 self.store.record_trace(
                     trace_id=trace.trace_id,
                     request_id=trace.request_id,
@@ -1155,6 +1263,20 @@ class MeshOrchestrator:
         }
 
         if record_to_store:
+            resp_text = self._extract_response_text_for_metering(
+                inf_body=inf_body,
+                rag_result=rag_result,
+                clinical_result=clinical_result,
+            )
+            usage = self._record_usage_metering(
+                trace_id=trace.trace_id,
+                tenant_id=auth.tenant_id,
+                model_source=model_source,
+                outcome=outcome,
+                prompt_text=safe_replay_prompt,
+                response_text=resp_text,
+            )
+            result["usage"] = usage
             self.store.record_trace(
                 trace_id=trace.trace_id,
                 request_id=trace.request_id,

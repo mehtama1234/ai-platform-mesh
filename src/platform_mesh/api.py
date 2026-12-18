@@ -26,6 +26,11 @@ from platform_mesh import __version__
 from platform_mesh.auth import TenantAuthenticator
 from platform_mesh.config import MeshConfig
 from platform_mesh.eval_suite import run_release_gate, run_release_gate_stream
+from platform_mesh.finops import (
+    MODEL_PRICING_USD_PER_1M,
+    BudgetExceededError,
+    export_ledger_csv,
+)
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.orchestrator import (
     MeshOrchestrator,
@@ -91,6 +96,12 @@ class PolicyUpdateRequest(BaseModel):
     clinical_escalate_red_flags: bool | None = None
     author: str | None = Field(default=None, min_length=1, max_length=120)
     rationale: str | None = Field(default=None, max_length=400)
+
+
+class FinopsBudgetRequest(BaseModel):
+    monthly_budget_usd: float = Field(..., ge=0.0, le=1_000_000.0)
+    max_tokens_per_day: int = Field(default=0, ge=0, le=1_000_000_000)
+    hard_enforce: bool = False
 
 
 class PolicyRollbackRequest(BaseModel):
@@ -911,21 +922,38 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
-        result = await orchestrator.execute_pipeline(
-            auth=auth_ctx,
-            trace=trace,
-            prompt=req.prompt,
-            workflow=req.workflow,
-            model=req.model,
-            top_k=req.top_k,
-            vitals=req.vitals,
-            inferlens_tier=req.inferlens_tier,
-            inferlens_priority=req.inferlens_priority,
-            upstream_provider=x_upstream_provider,
-            upstream_model=x_upstream_model,
-            upstream_base_url=x_upstream_base_url,
-            upstream_api_key=x_upstream_api_key,
-        )
+        try:
+            result = await orchestrator.execute_pipeline(
+                auth=auth_ctx,
+                trace=trace,
+                prompt=req.prompt,
+                workflow=req.workflow,
+                model=req.model,
+                top_k=req.top_k,
+                vitals=req.vitals,
+                inferlens_tier=req.inferlens_tier,
+                inferlens_priority=req.inferlens_priority,
+                upstream_provider=x_upstream_provider,
+                upstream_model=x_upstream_model,
+                upstream_base_url=x_upstream_base_url,
+                upstream_api_key=x_upstream_api_key,
+            )
+        except BudgetExceededError as exc:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": exc.code,
+                    "code": exc.code,
+                    "detail": exc.message,
+                    "tenant_id": exc.tenant_id,
+                    "budget": exc.budget_summary,
+                },
+                headers={
+                    "traceparent": trace.traceparent,
+                    "X-Request-ID": trace.request_id,
+                    "X-Platform-Tenant": auth_ctx.tenant_id,
+                },
+            )
         return JSONResponse(
             status_code=result["status_code"],
             content=result,
@@ -948,7 +976,7 @@ def create_app(
         x_upstream_model: str | None = Header(default=None),
         x_upstream_base_url: str | None = Header(default=None),
         x_upstream_api_key: str | None = Header(default=None),
-    ) -> StreamingResponse:
+    ) -> Response:
         auth_ctx, remaining = authenticator.authenticate(
             x_api_key=x_api_key,
             authorization=authorization,
@@ -966,6 +994,24 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        try:
+            orchestrator.check_tenant_budget(auth_ctx.tenant_id)
+        except BudgetExceededError as exc:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": exc.code,
+                    "code": exc.code,
+                    "detail": exc.message,
+                    "tenant_id": exc.tenant_id,
+                    "budget": exc.budget_summary,
+                },
+                headers={
+                    "traceparent": trace.traceparent,
+                    "X-Request-ID": trace.request_id,
+                    "X-Platform-Tenant": auth_ctx.tenant_id,
+                },
+            )
 
         async def _event_gen() -> AsyncIterator[str]:
             async for event_name, payload in orchestrator.execute_pipeline_stream(
@@ -1604,6 +1650,90 @@ def create_app(
                 },
             )
         return JSONResponse(status_code=200, content=scorecard)
+
+    @app.get("/v1/mesh/finops/summary")
+    async def get_finops_summary(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        summary = store.get_finops_summary(auth_ctx.tenant_id)
+        summary["pricing_table_usd_per_1m"] = {
+            k: {"input_usd": v[0], "output_usd": v[1]} for k, v in MODEL_PRICING_USD_PER_1M.items()
+        }
+        summary["pricing_disclaimer"] = (
+            "Local reference runs cost $0.00; external model costs are estimated from token counts "
+            "and published reference rates, not provider billing invoices."
+        )
+        return summary
+
+    @app.post("/v1/mesh/finops/budget")
+    async def update_finops_budget(
+        req: FinopsBudgetRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        store.set_tenant_budget(
+            tenant_id=auth_ctx.tenant_id,
+            monthly_budget_usd=req.monthly_budget_usd,
+            max_tokens_per_day=req.max_tokens_per_day,
+            hard_enforce=req.hard_enforce,
+        )
+        summary = store.get_finops_summary(auth_ctx.tenant_id)
+        summary["pricing_table_usd_per_1m"] = {
+            k: {"input_usd": v[0], "output_usd": v[1]} for k, v in MODEL_PRICING_USD_PER_1M.items()
+        }
+        summary["pricing_disclaimer"] = (
+            "Local reference runs cost $0.00; external model costs are estimated from token counts "
+            "and published reference rates, not provider billing invoices."
+        )
+        return summary
+
+    @app.get("/v1/mesh/finops/export")
+    async def export_finops_ledger(
+        format: Literal["csv", "json"] = Query(default="csv"),
+        download: bool = Query(default=False),
+        limit: int = Query(default=1000, ge=1, le=5000),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        api_key: str | None = Query(default=None),
+    ) -> Response:
+        auth_ctx, _ = authenticator.authenticate(
+            x_api_key=x_api_key or api_key,
+            authorization=authorization,
+            enforce_rate_limit=False,
+        )
+        rows = store.list_usage_entries(auth_ctx.tenant_id, limit=limit)
+        safe_tenant = Path(auth_ctx.tenant_id).name
+        headers: dict[str, str] = {"X-Platform-Tenant": auth_ctx.tenant_id}
+        if download:
+            headers["Content-Disposition"] = (
+                f'attachment; filename="usage-ledger-{safe_tenant}.{format}"'
+            )
+        if format == "json":
+            return JSONResponse(
+                content={
+                    "tenant_id": auth_ctx.tenant_id,
+                    "count": len(rows),
+                    "entries": rows,
+                },
+                headers=headers,
+            )
+        csv_text = export_ledger_csv(rows)
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers=headers,
+        )
 
     @app.get("/v1/mesh/metrics/summary")
     async def metrics_summary(
