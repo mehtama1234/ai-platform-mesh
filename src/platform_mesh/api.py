@@ -31,6 +31,7 @@ from platform_mesh.finops import (
     BudgetExceededError,
     export_ledger_csv,
 )
+from platform_mesh.glassbox_hop import GlassBoxHopService
 from platform_mesh.metrics import MetricsRegistry
 from platform_mesh.orchestrator import (
     MeshOrchestrator,
@@ -87,6 +88,12 @@ class ChaosBurstRequest(BaseModel):
     count: int = Field(default=10, ge=1, le=50)
     workflow: Literal["rag", "clinical", "chat"] = "chat"
     prompt: str = "Explain SQLite FTS5 bm25() ranking during chaos failover validation."
+
+
+class MeshGlassBoxRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    output_text: str = Field(default="Governed mesh glass-box response.")
+    stream_id: str = Field(default="mesh-glassbox-stream")
 
 
 class PolicyUpdateRequest(BaseModel):
@@ -2677,6 +2684,95 @@ def create_app(
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    glassbox_hop = GlassBoxHopService()
+
+    @app.post("/v1/mesh/glassbox/govern")
+    async def govern_mesh_glassbox(
+        req: MeshGlassBoxRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        body = glassbox_hop.govern(
+            prompt=req.prompt,
+            output_text=req.output_text,
+            tenant_id=auth_ctx.tenant_id,
+            trace_id=trace.trace_id,
+        )
+        return JSONResponse(
+            status_code=200,
+            content=body,
+            headers={
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.post("/v1/mesh/glassbox/stream")
+    async def stream_mesh_glassbox(
+        req: MeshGlassBoxRequest,
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        frames = glassbox_hop.stream_frames(
+            prompt=req.prompt,
+            output_text=req.output_text,
+            stream_id=req.stream_id,
+        )
+        return StreamingResponse(
+            iter(frames),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "traceparent": trace.traceparent,
+                "X-Request-ID": trace.request_id,
+                "X-Platform-Tenant": auth_ctx.tenant_id,
+                "X-RateLimit-Remaining": str(remaining),
+            },
+        )
+
+    @app.get("/v1/mesh/glassbox/vault")
+    async def get_mesh_glassbox_vault(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        traceparent: str | None = Header(default=None),
+        x_request_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_ctx, remaining = authenticator.authenticate(
+            x_api_key=x_api_key,
+            authorization=authorization,
+            workflow="semantic",
+        )
+        trace = parse_or_create_trace(traceparent=traceparent, request_id=x_request_id)
+        return JSONResponse(
+            status_code=200,
+            content=glassbox_hop.vault_summary(),
+            headers={
                 "traceparent": trace.traceparent,
                 "X-Request-ID": trace.request_id,
                 "X-Platform-Tenant": auth_ctx.tenant_id,
