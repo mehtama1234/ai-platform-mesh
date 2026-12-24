@@ -42,11 +42,11 @@
     function tbs() {
       $$('[data-tb]').forEach(function (el) {
         var d = el.dataset, avail = el.parentNode.clientWidth || 420, w = Math.max(280, Math.min(+d.w || 420, avail));
-        el.innerHTML = up(S2S.svg('titleblock', { dwg: d.tb, rev: d.rev || 'A', scale: d.scale || 'NTS', status: d.status || 'PROTOTYPE', w: w }));
+        el.innerHTML = up(Guide.svg('titleblock', { dwg: d.tb, rev: d.rev || 'A', scale: d.scale || 'NTS', status: d.status || 'PROTOTYPE', w: w }));
       });
     }
     tbs(); var rt; window.addEventListener('resize', function () { clearTimeout(rt); rt = setTimeout(tbs, 120); });
-    $$('[data-draw]').forEach(function (el) { var o = JSON.parse(el.dataset.draw); el.innerHTML = up(S2S.svg(o.part, o)); });
+    $$('[data-draw]').forEach(function (el) { var o = JSON.parse(el.dataset.draw); el.innerHTML = up(Guide.svg(o.part, o)); });
     $$('form[data-nothing-sent]').forEach(function (f) { f.addEventListener('submit', function (e) { e.preventDefault(); }); });
     taskBanner();
   }

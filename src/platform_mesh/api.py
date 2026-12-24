@@ -859,11 +859,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="Static asset not found.")
         return FileResponse(path=target)
 
-    # S2S UX: the Sense-to-Silicon prototype UI, served read-only at /s2s/. Its console calls
+    # Guide UX: the drawing-set prototype UI, served read-only at /guide/. Its console calls
     # /v1/mesh/chaos/upstream and /v1/mesh/execute on this same server.
-    s2s_ui_dir = Path(__file__).resolve().parent / "s2s_ui"
-    if (s2s_ui_dir / "index.html").is_file():
-        app.mount("/s2s", StaticFiles(directory=str(s2s_ui_dir), html=True), name="s2s-ux")
+    guide_ui_dir = Path(__file__).resolve().parent / "guide_ui"
+    if (guide_ui_dir / "index.html").is_file():
+        app.mount("/guide", StaticFiles(directory=str(guide_ui_dir), html=True), name="guide-ux")
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
