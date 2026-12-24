@@ -1,4 +1,4 @@
-/* S2S UX, live build: the console calls this server's own control plane,
+/* Guide UX, live build: the console calls this server's own control plane,
    POST /v1/mesh/execute and POST /v1/mesh/chaos/upstream (src/platform_mesh/api.py).
    Both need an X-API-Key; the hop services must be running for a trace to complete. */
 (function () {

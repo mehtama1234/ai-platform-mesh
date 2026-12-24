@@ -44,8 +44,8 @@
   function chrome() {
     var btn = $('.menu-btn'), nav = $('#nav');
     if (btn && nav) btn.addEventListener('click', function () { var o = nav.classList.toggle('open'); btn.setAttribute('aria-expanded', o); btn.textContent = o ? 'Close' : 'Menu'; });
-    $$('[data-tb]').forEach(function (el) { var d = el.dataset; el.innerHTML = S2S.svg('titleblock', { dwg: d.tb, rev: d.rev || 'A', scale: d.scale || 'NTS', status: d.status || 'PROPOSED', w: +d.w || 420 }); });
-    $$('[data-draw]').forEach(function (el) { var o = JSON.parse(el.dataset.draw); el.classList.add('part-' + o.part); el.innerHTML = S2S.svg(o.part, o); });
+    $$('[data-tb]').forEach(function (el) { var d = el.dataset; el.innerHTML = Guide.svg('titleblock', { dwg: d.tb, rev: d.rev || 'A', scale: d.scale || 'NTS', status: d.status || 'PROPOSED', w: +d.w || 420 }); });
+    $$('[data-draw]').forEach(function (el) { var o = JSON.parse(el.dataset.draw); el.classList.add('part-' + o.part); el.innerHTML = Guide.svg(o.part, o); });
     $$('[data-toggle-ghost]').forEach(function (b) {
       var tgt = document.getElementById(b.dataset.toggleGhost);
       b.addEventListener('click', function () { var off = tgt.classList.toggle('no-ghosts'); b.setAttribute('aria-pressed', String(!off)); b.textContent = '[ unknowns : ' + (off ? 'off' : 'on') + ' ]'; });
@@ -71,13 +71,13 @@
   function drawMobile(ov, cr) {
     var base = { cols: 8, G: 88, rows: floorRows('atlas-mep'), padL: 16, padR: 16, padTop: 120 };
     var box = { l: 170, t: 150, w: 330, h: 250 };
-    ov.innerHTML = S2S.floor(Object.assign({}, base, { leaders: null, detailBox: box, alt: 'Overview of the floor: 23 stations. A dashed box marks detail A around AtlasMEP.' }));
-    cr.innerHTML = S2S.floor(Object.assign({}, base, { leaders: MOB_LEADERS, crop: box, cls: 's2s-crop', alt: 'Detail A at 2 times: AtlasMEP in rust with its two neighbours, four numbered leaders.' }));
+    ov.innerHTML = Guide.floor(Object.assign({}, base, { leaders: null, detailBox: box, alt: 'Overview of the floor: 23 stations. A dashed box marks detail A around AtlasMEP.' }));
+    cr.innerHTML = Guide.floor(Object.assign({}, base, { leaders: MOB_LEADERS, crop: box, cls: 'guide-crop', alt: 'Detail A at 2 times: AtlasMEP in rust with its two neighbours, four numbered leaders.' }));
   }
   function drawFloor(el, opts) {
     opts = opts || {};
     if (opts.detail) opts.detailAt = [1104, -16];
-    el.innerHTML = S2S.floor({ detailAt: opts.detailAt, cols: 8, G: 88, rows: floorRows('atlas-mep'), leaders: opts.leaders === false ? null : FOCUS_LEADERS, padL: 16, padR: 16, padTop: opts.detail ? 70 : 120, extraR: opts.leaders === false ? 0 : 300, alt: 'Scale model of the factory floor: 23 ventures as stations in three rows on one plate, joined by the shared core. AtlasMEP is in focus.' });
+    el.innerHTML = Guide.floor({ detailAt: opts.detailAt, cols: 8, G: 88, rows: floorRows('atlas-mep'), leaders: opts.leaders === false ? null : FOCUS_LEADERS, padL: 16, padR: 16, padTop: opts.detail ? 70 : 120, extraR: opts.leaders === false ? 0 : 300, alt: 'Scale model of the factory floor: 23 ventures as stations in three rows on one plate, joined by the shared core. AtlasMEP is in focus.' });
   }
   function legend(el) {
     el.innerHTML = V.map(function (v) { var f = v.slug === 'atlas-mep'; return '<li><a href="venture.html?v=' + v.slug + '"' + (f ? ' class="focus"' : '') + '><span class="tg">' + String(v.n).padStart(2, '0') + '</span><span><span class="nm">' + esc(v.name) + '</span><span class="tm">' + esc(v.term) + '</span></span></a></li>'; }).join('') +
@@ -89,7 +89,7 @@
     var grid = $('#vgrid'), status = $('#vstatus'), q = $('#vq'), state = qs.get('state') || 'ok', wing = qs.get('wing') || 'all';
     function setChip() { $$('.chip[data-wing]').forEach(function (c) { c.setAttribute('aria-pressed', String(c.dataset.wing === wing)); }); }
     function card(v) {
-      return '<article class="card vcard"><div class="pic" aria-hidden="true">' + S2S.svg('station', { variant: v.v, focus: false }) + '</div>' +
+      return '<article class="card vcard"><div class="pic" aria-hidden="true">' + Guide.svg('station', { variant: v.v, focus: false }) + '</div>' +
         '<div class="meta"><span>#' + v.n + ' · ' + esc(wingName(v.wing)) + '</span><span>MODELLED</span></div>' +
         '<h3 class="nm"><a class="stretch" href="venture.html?v=' + v.slug + '" style="text-decoration:none">' + esc(v.name) + '</a></h3>' +
         '<p class="tm" style="color:#211a16">' + esc(v.term) + '</p><p>' + esc(v.desc) + '</p></article>';
@@ -108,7 +108,7 @@
       status.textContent = list.length + ' of ' + V.length + ' ventures shown';
       if (!list.length) {
         grid.innerHTML = '<div class="notice ghostbox" style="grid-column:1/-1;flex-direction:column;align-items:flex-start"><div data-ghost></div><p style="margin:0"><strong>No venture matches “' + esc(q.value) + '”.</strong> Try a plain word such as <em>lab</em>, <em>audit</em> or <em>3D</em>.</p><button class="cta ghost" type="button" id="clear">Clear the search</button></div>';
-        $('[data-ghost]', grid).innerHTML = S2S.svg('ghost', { a: 60, b: 48, h: 36, label: 'No match', source: 'search: ' + q.value.slice(0, 24) });
+        $('[data-ghost]', grid).innerHTML = Guide.svg('ghost', { a: 60, b: 48, h: 36, label: 'No match', source: 'search: ' + q.value.slice(0, 24) });
         $('#clear').addEventListener('click', function () { q.value = ''; wing = 'all'; render(); q.focus(); });
         return;
       }
@@ -130,10 +130,10 @@
     var md = $('meta[name=description]'); if (md) md.setAttribute('content', v.term + '. ' + v.desc);
     $$('[data-v]').forEach(function (el) { el.textContent = v[el.dataset.v]; });
     $('#vnum').textContent = '#' + v.n + ' · ' + wingName(v.wing);
-    $('#vmodel').style.width = '340px'; $('#vmodel').innerHTML = S2S.svg('station', { variant: v.v, focus: true, tag: String(v.n).padStart(2, '0'), alt: v.name + ' station, in focus' });
-    $('#vshared').innerHTML = S2S.svg('block', { a: 300, b: 36, h: 8, tone: 'esp', sx: 16, shadow: false, alt: 'Shared core spine' });
-    $('#vghost').innerHTML = S2S.svg('ghost', { a: 64, b: 48, h: 36, label: 'Measured time saved', source: 'source: 30-day pilot, not run' });
-    $('#vtb').innerHTML = S2S.svg('titleblock', { dwg: 'S2S-' + String(v.n).padStart(3, '0') + ' ' + v.slug.split('-')[0].toUpperCase().slice(0, 9), rev: 'A', scale: 'NTS', status: 'MODELLED', w: 420 });
+    $('#vmodel').style.width = '340px'; $('#vmodel').innerHTML = Guide.svg('station', { variant: v.v, focus: true, tag: String(v.n).padStart(2, '0'), alt: v.name + ' station, in focus' });
+    $('#vshared').innerHTML = Guide.svg('block', { a: 300, b: 36, h: 8, tone: 'esp', sx: 16, shadow: false, alt: 'Shared core spine' });
+    $('#vghost').innerHTML = Guide.svg('ghost', { a: 64, b: 48, h: 36, label: 'Measured time saved', source: 'source: 30-day pilot, not run' });
+    $('#vtb').innerHTML = Guide.svg('titleblock', { dwg: 'Guide-' + String(v.n).padStart(3, '0') + ' ' + v.slug.split('-')[0].toUpperCase().slice(0, 9), rev: 'A', scale: 'NTS', status: 'MODELLED', w: 420 });
     var i = V.indexOf(v), prev = V[(i - 1 + V.length) % V.length], next = V[(i + 1) % V.length];
     $('#vprev').href = 'venture.html?v=' + prev.slug; $('#vprev').textContent = '← ' + prev.name;
     $('#vnext').href = 'venture.html?v=' + next.slug; $('#vnext').textContent = next.name + ' →';
@@ -145,10 +145,10 @@
   function evidencePage() {
     var body = $('#cbody'), sel = qs.get('c') || 'C-02';
     var counts = {}; SF.claims.forEach(function (c) { counts[c.ev] = (counts[c.ev] || 0) + 1; });
-    $('#evbars').innerHTML = ['sourced', 'worked out', 'typed in', 'conflict', 'unknown'].map(function (k) { return S2S.svg('bar', { label: k[0].toUpperCase() + k.slice(1), value: counts[k] || 0, max: 10, evidence: k, focus: k === 'conflict', unit: 'claims', w: 220, note: 'line style: ' + k }); }).join('');
+    $('#evbars').innerHTML = ['sourced', 'worked out', 'typed in', 'conflict', 'unknown'].map(function (k) { return Guide.svg('bar', { label: k[0].toUpperCase() + k.slice(1), value: counts[k] || 0, max: 10, evidence: k, focus: k === 'conflict', unit: 'claims', w: 220, note: 'line style: ' + k }); }).join('');
     function render() {
       body.innerHTML = SF.claims.map(function (c) {
-        return '<tr' + (c.id === sel ? ' class="sel"' : '') + '><td class="mono"><button class="rowbtn" type="button" data-id="' + c.id + '" aria-pressed="' + (c.id === sel) + '">' + c.id + '</button></td><td>' + esc(c.claim) + '</td><td class="n">' + (c.value == null ? '—' : esc(c.value)) + '</td><td>' + S2S.svg('evidence', { kind: c.ev }) + '</td></tr>';
+        return '<tr' + (c.id === sel ? ' class="sel"' : '') + '><td class="mono"><button class="rowbtn" type="button" data-id="' + c.id + '" aria-pressed="' + (c.id === sel) + '">' + c.id + '</button></td><td>' + esc(c.claim) + '</td><td class="n">' + (c.value == null ? '—' : esc(c.value)) + '</td><td>' + Guide.svg('evidence', { kind: c.ev }) + '</td></tr>';
       }).join('');
       var c = SF.claims.filter(function (x) { return x.id === sel; })[0];
       $('#ins').innerHTML = '<p class="eyebrow">Number inspector · ' + c.id + '</p><div class="num" style="font:400 48px/1 Fraunces,serif;margin-top:8px">' + (c.value == null ? '—' : esc(c.value)) + '</div><p style="font-weight:500;margin:8px 0 0">' + esc(c.claim) + '</p>' +
@@ -218,7 +218,7 @@
     var res = store.get('results') || {}, n = 0;
     $$('[data-task]').forEach(function (row) { var k = row.dataset.task, s = $('.st', row); if (res[k] === 'pass') { n++; s.textContent = 'pass'; s.style.color = '#211a16'; s.style.fontWeight = '600'; } else { s.textContent = '—'; } });
     var need = Math.ceil(Object.keys(TASKS).length * 0.7);
-    $('#tdial').innerHTML = S2S.svg('dial', { label: 'Tasks passed', value: n, flip: need, min: 0, max: 7, unit: 'of 7', decimals: 0, flipLabel: 'bar', holds: 'BELOW BAR', flips: 'CLEARS BAR', focus: true });
+    $('#tdial').innerHTML = Guide.svg('dial', { label: 'Tasks passed', value: n, flip: need, min: 0, max: 7, unit: 'of 7', decimals: 0, flipLabel: 'bar', holds: 'BELOW BAR', flips: 'CLEARS BAR', focus: true });
     $('#treset').addEventListener('click', function () { store.set('results', {}); store.set('task', null); location.reload(); });
   }
 

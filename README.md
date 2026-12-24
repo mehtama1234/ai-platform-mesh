@@ -199,7 +199,7 @@ Ready-to-deploy manifests are included for three managed container platforms, al
 | `GET /metrics` | Public | Prometheus `text/plain; version=0.0.4` scrape endpoint |
 | `POST /v1/mesh/governed-answer` | `X-API-Key` or `Bearer` JWT | Hop 1 firewall screen, then Hop 3 and Hop 6 (Semantic Trust Plane) together; `DRIFT_BLOCKED` when their OKF hashes differ |
 | `POST /v1/mesh/semantic/query` · `GET /v1/mesh/semantic/verify` · `GET /v1/mesh/semantic/eval` | `X-API-Key` or `Bearer` JWT | Proxy to Hop 6, the Semantic Trust Plane |
-| `GET /s2s/` | Public | Static Sense-to-Silicon prototype UI (branch `s2s-ux`) |
+| `GET /guide/` | Public | Static drawing-set prototype UI (branch `guide-ux`) |
 
 ## Prometheus SLO Alert Rules
 

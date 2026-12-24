@@ -1,6 +1,6 @@
 {
-  "$schema": "s2s-drawing-kit/tokens@1",
-  "name": "Sense to Silicon drawing kit",
+  "$schema": "guide-drawing-kit/tokens@1",
+  "name": "drawing kit",
   "color": {
     "light": {
       "page": "#f4ede1",
